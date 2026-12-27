@@ -4,13 +4,17 @@
 
 [![安装脚本](https://img.shields.io/badge/Tampermonkey-安装脚本-c72d60?style=for-the-badge)](https://raw.githubusercontent.com/gendu-amd/biliHoyoFairy/main/biliHoyoFairy.user.js)　[Greasy Fork](https://greasyfork.org/zh-CN/scripts/582873) · [使用指南](docs/GUIDE.md) · [反馈问题](https://github.com/gendu-amd/biliHoyoFairy/issues)
 
-![模拟推荐流中，标题含「限时抢购」的视频被隐藏，下一条视频自动补位](docs/images/comparison.png)
+![搜索「鸣潮」时，审查模式在视频卡片上标出命中原因，右侧面板显示最近拦截](docs/images/comparison.png)
+
+这次搜索「鸣潮」共识别 42 张卡片，**38 张标题命中「鸣潮」**。审查模式会标记命中项，关闭审查模式后会直接隐藏。
+
+[添加规则前](docs/images/before.png) · [查看实际屏蔽效果](docs/images/filtered.png)
 
 ## 快速开始
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)，按提示启用用户脚本。选择上方任一来源安装脚本，只装一份即可。
 2. 刷新 B 站页面，点右下角的脚本角标，打开「基础 → 添加规则」。
-3. 选「屏蔽标题关键词」，输入 `限时抢购`，查看匹配示例后点「添加」。
+3. 选「屏蔽标题关键词」，输入 `鸣潮`，查看匹配示例后点「添加」。
 
 **想找回某个视频？** 在「基础 → 最近拦截」点「只放行此视频」，其他规则照常生效。
 
@@ -22,7 +26,9 @@
 - **单独过滤评论**　在「评论」中设置关键词和名单，和视频规则分开管理。
 - **使用现成规则**　浏览预置规则，或[订阅可信来源](docs/GUIDE.md#名单订阅和备份)。白名单优先于屏蔽规则。
 
-支持首页、热门、排行榜、搜索、播放页推荐、动态和评论区。图中内容均为模拟示例。
+![按名称或 UID 管理视频名单，按等级、字数等条件单独过滤评论](docs/images/lists.png)
+
+支持首页、热门、排行榜、搜索、播放页推荐、动态和评论区。截图来自 B 站公开搜索页和脚本实际面板，规则与名单仅作演示。
 
 ## 隐私与账号
 

@@ -6,7 +6,7 @@
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)，按管理器提示开启用户脚本支持。
 2. 选择 [GitHub 主分支](https://raw.githubusercontent.com/gendu-amd/biliHoyoFairy/main/biliHoyoFairy.user.js) 或 [Greasy Fork 原作者页面](https://greasyfork.org/zh-CN/scripts/582873)，核对作者 `gendu-amd`、版本和权限。只保留一个启用的条目。
-3. 刷新 B 站页面，点击右下角的脚本角标，打开「基础 → 添加规则」。保留默认的「屏蔽标题关键词」，只输入 `限时抢购`，查看匹配示例后点「添加」。这里会自动限定标题，不用加 `title:` 前缀。
+3. 刷新 B 站页面，点击右下角的脚本角标，打开「基础 → 添加规则」。保留默认的「屏蔽标题关键词」，只输入 `鸣潮`，查看匹配示例后点「添加」。这里会自动限定标题，不用加 `title:` 前缀。
 
 想先看看哪些视频会被隐藏？开启「基础 → 浏览与操作 → 审查模式」后刷新页面。用「最近拦截 → 只放行此视频」可以保留一条视频，不影响同一作者的其他视频。
 
