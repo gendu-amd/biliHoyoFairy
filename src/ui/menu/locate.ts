@@ -1,6 +1,6 @@
 // 从鼠标事件定位页面元素（视频卡 / 评论宿主 / 播放页 UP）。
 // 统一走 composedPath：事件穿过 shadow 边界时 target 会被重定向到宿主，closest 走不进影子树。
-import { isCommentTag, PAGE_HEADER_SELECTOR, VIDEO_PAGE_UP_BOX, VIDEO_PAGE_UP_NAME } from '../../selectors';
+import { isCommentTag, COMMENT_BODY_SELECTORS, COMMENT_HEADER_SELECTORS, PAGE_HEADER_SELECTOR, VIDEO_PAGE_UP_BOX, VIDEO_PAGE_UP_NAME } from '../../selectors';
 import { VIDEO_CARD_SELECTOR, pageType } from '../../page';
 import { asCommentHost } from '../../comments';
 import type { CommentHost } from '../../comments';
@@ -57,4 +57,34 @@ export function findCommentHost(e: MouseEvent): CommentHost | null {
     if (host) return host;
   }
   return null;
+}
+
+export type CommentTargetKind = 'header' | 'body' | 'other';
+
+const CMT_HEADER_SEL = COMMENT_HEADER_SELECTORS.join(',');
+const CMT_BODY_SEL = COMMENT_BODY_SELECTORS.join(',');
+
+/** 纯分类：路径由近到远。正文优先判定，避免用户名/时间外层把正文包住时误判为 header。 */
+export function commentTargetKind(path: Element[]): CommentTargetKind {
+  let header = false;
+  for (const el of path) {
+    try {
+      if (el.matches(CMT_BODY_SEL)) return 'body';
+      if (el.matches(CMT_HEADER_SEL)) header = true;
+    } catch (e) {
+      /* 选择器异常不阻断右键：按未命中处理 */
+    }
+  }
+  return header ? 'header' : 'other';
+}
+
+/** 从真实事件路径取分类；元素收窄发生在这一层，commentTargetKind 保持可用 DOM 替身测试。 */
+export function commentTargetKindOfEvent(e: MouseEvent): CommentTargetKind {
+  const path: EventTarget[] = (e.composedPath && e.composedPath()) || [];
+  const els: Element[] = [];
+  for (const n of path) {
+    const el = elementOf(n);
+    if (el) els.push(el);
+  }
+  return commentTargetKind(els);
 }

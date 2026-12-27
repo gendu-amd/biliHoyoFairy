@@ -1,14 +1,16 @@
+import { displayReason } from './ui/reason';
 // 评论区过滤（读评论 Web Component 的 .__data，DOM 层隐藏/折叠）。
 // B 站新版评论是 Web Component（bili-comment-thread-renderer=一级 / bili-comment-reply-renderer=二级），
 // 数据挂在宿主元素的 .__data 上；靠 attachShadow 钩子把这些组件的 shadowRoot 收进 shadowRoots，再读 __data 判定。
 // 全部字段访问走可选链，缺字段=不命中，绝不抛错。
 import { CONFIG } from './config';
 import { COMMENT_BOTS, COMMENT_AD_RE } from './constants';
-import { lc, textHit } from './match/normalize';
+import { lc, textHit, whichHit } from './match/normalize';
 import { M, ruleVersion } from './match/engine';
 import { commentRoots, shadowRoots } from './shadow';
 import { hideEl, showEl, isHidden } from './hide';
 import { recordBlock } from './stats';
+import { health } from './health';
 import { log, safe } from './logging';
 import { COMMENT_TAGS, isCommentTag } from './selectors';
 
@@ -20,6 +22,7 @@ interface CmtMember {
   avatar?: string;
   level_info?: { current_level?: number };
   vip?: { vipStatus?: number };
+  is_senior_member?: number; // 硬核会员标记（0/1；部分接口/旧数据可能没有）
 }
 interface CmtContent {
   message?: string;
@@ -27,6 +30,8 @@ interface CmtContent {
 }
 interface CmtData {
   mid?: string | number;
+  like?: number; // 评论点赞数（部分页面/接口可能缺失）
+  rcount?: number; // 评论回复数（部分页面/接口可能缺失）
   member?: CmtMember;
   content?: CmtContent;
   reply_control?: { is_up_top?: boolean };
@@ -40,6 +45,7 @@ export interface CommentHost extends HTMLElement {
   __upMid?: string | number; // 视频 UP 的 mid（可能缺）
   __user?: { uname?: string }; // 当前登录用户（可能缺）
   __bfbCmtPh?: HTMLElement | null;
+  __bfbCmtReplies?: HTMLElement | null; // 该评论的楼中楼容器（父评论命中时一并收起）
   __bfbCmtMk?: HTMLElement | null; // 审查模式的标记条
   __bfbCmtV?: number;
   __bfbCmtHit?: boolean;
@@ -61,6 +67,9 @@ export interface CmtInfo {
   uname: string;
   mid: string | number | undefined;
   level: number | null;
+  like: number | null;
+  replies: number | null;
+  senior: boolean | null;
   noface: boolean;
   message: string;
   members: CmtMember[];
@@ -80,6 +89,8 @@ function cmtCleanMsg(msg: unknown, isSub: boolean): string {
 // 组合出来的整串（如 👨‍👩‍👦）被拆成零件删掉正是想要的效果，故定点豁免该规则。
 // eslint-disable-next-line no-misleading-character-class
 const EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE00}-\u{FE0F}\u{1F1E6}-\u{1F1FF}\u200d\u{20E3}]/gu;
+// 中英文常见断句符号；只用于「无标点长评」启发式，不追求语言学完备。
+const PUNCT_RE = /[，。！？；：、,.!?;:~～…—"'“”‘’（）()【】《》<>]/;
 
 export function readCmt(host: CommentHost | null | undefined): CmtInfo {
   const d: CmtData = (host && host.__data) || {};
@@ -91,6 +102,9 @@ export function readCmt(host: CommentHost | null | undefined): CmtInfo {
     uname: ((member.uname || '') + '').trim(),
     mid: d.mid,
     level: typeof lv === 'number' ? lv : null,
+    like: typeof d.like === 'number' ? d.like : null,
+    replies: typeof d.rcount === 'number' ? d.rcount : null,
+    senior: typeof member.is_senior_member === 'number' ? !!member.is_senior_member : null,
     noface: (member.avatar || '').endsWith('noface.jpg') && (vipStatus === 0 || vipStatus == null),
     message: (content.message || '') + '',
     members: Array.isArray(content.members) ? content.members : [],
@@ -107,13 +121,38 @@ export function matchComment(c: CmtInfo, isSub: boolean): string | null {
   const cc = CONFIG.comment;
   // —— 白名单 ——
   if (cc.allowUp && c.upMid != null && c.mid != null && String(c.mid) === String(c.upMid)) return null;
+  if (c.mid != null && M.cmtAllowUidSet.has(String(c.mid))) return null;
+  if (c.uname && M.cmtAllowNameSet.has(lc(c.uname))) return null;
   if (cc.allowPin && !isSub && c.isUpTop) return null;
   if (cc.allowMe && c.me && (c.uname === c.me || c.message.includes('@' + c.me))) return null;
   // —— 黑名单 ——
-  if (c.uname && M.cmtUserSet.has(lc(c.uname))) return '评论用户:' + c.uname;
-  if (c.uname && textHit(c.uname, M.cmtUserKw)) return '评论昵称词';
+  // UID 比用户名稳定：改名/重名都不会漏，原因串带 UID 以便规则体检反查。
+  if (c.mid != null && M.cmtUidSet.has(String(c.mid))) return '评论UID:' + String(c.mid);
+  if (c.uname) {
+    const userRule = M.cmtUserMap.get(lc(c.uname));
+    if (userRule) return '评论用户:' + userRule;
+    if (textHit(c.uname, M.cmtUserKw)) {
+      const rule = whichHit(c.uname, M.cmtUserKw);
+      return rule ? '评论昵称词:' + rule : '评论昵称词';
+    }
+  }
   const clean = cmtCleanMsg(c.message, isSub);
-  if (textHit(clean, M.cmtKw)) return '评论关键词';
+  if (textHit(clean, M.cmtKw)) {
+    const rule = whichHit(clean, M.cmtKw);
+    return rule ? '评论关键词:' + rule : '评论关键词';
+  }
+  // 字数按码点算，避免 emoji/代理对把「两个字符」当成四个字。
+  const len = Array.from(clean).length;
+  if (cc.minWords > 0 && len < cc.minWords) return `评论字数<${cc.minWords}`;
+  if (cc.minCmtLikes > 0 && c.like != null && c.like < cc.minCmtLikes) return `评论赞<${cc.minCmtLikes}`;
+  // 无标点长评：先有长度门槛，避免把「好」「确实」这类正常短评误杀。
+  if (cc.noPunctMinWords > 0 && len >= cc.noPunctMinWords && !PUNCT_RE.test(clean)) {
+    return `评论无标点(≥${cc.noPunctMinWords}字)`;
+  }
+  if (cc.maxCmtReplies > 0 && c.replies != null && c.replies > cc.maxCmtReplies) {
+    return `评论回复>${cc.maxCmtReplies}`;
+  }
+  if (cc.onlySenior && c.senior === false) return '非硬核会员';
   if (cc.minLevel > 0 && c.level != null && c.level < cc.minLevel) return `评论等级<${cc.minLevel}`;
   if (cc.hideNoFace && c.noface) return '默认头像非会员';
   if (cc.hideBot && c.uname && COMMENT_BOTS.has(c.uname)) return 'AI机器人';
@@ -131,15 +170,38 @@ export function matchComment(c: CmtInfo, isSub: boolean): string | null {
 // 曾经的实现点一下就把灰条 remove 掉，于是展开之后页面上再没有可点的东西——只能刷新。
 // 现在展开只改状态与文案，灰条始终在；__bfbCmtExpanded 只用来挡**自动**重扫（规则没变就别
 // 把用户特意展开的东西又折回去），不再兼任「永久展开」的开关。
+
+// 被屏蔽/折叠的父评论，其楼中楼容器要和父评论一起收起：B 站把回复放在
+// bili-comment-replies-renderer 里，某些版式下它是一个独立可见块（父 host display:none
+// 不一定能连带盖住），只藏父评论会留下「回复还挂在空白处」的残影。
+function repliesBoxOf(host: CommentHost): HTMLElement | null {
+  const sr = host.shadowRoot;
+  if (!sr) return null;
+  return sr.querySelector<HTMLElement>('bili-comment-replies-renderer');
+}
+
+function setRepliesHidden(host: CommentHost, hidden: boolean): void {
+  const box = repliesBoxOf(host);
+  if (!box) return;
+  host.__bfbCmtReplies = box;
+  if (hidden) hideEl(box);
+  else showEl(box);
+}
+
 function renderPlaceholder(ph: HTMLElement, host: CommentHost, reason: string) {
   const expanded = !!host.__bfbCmtExpanded;
   const txt = ph.querySelector('.bfb-ph-txt');
   const act = ph.querySelector('.bfb-ph-act');
-  if (txt) txt.textContent = (expanded ? '已展开 · 命中：' : '已折叠 · 命中：') + reason;
-  if (act) act.textContent = expanded ? '点击收起 ▴' : '点击展开 ▾';
+  if (txt) txt.textContent = (expanded ? '已展开 · ' : '已折叠 · ') + displayReason(reason);
+  if (act) act.textContent = expanded ? '收起' : '展开';
   ph.style.opacity = expanded ? '.6' : '';
-  if (expanded) showEl(host);
-  else hideEl(host);
+  if (expanded) {
+    showEl(host);
+    setRepliesHidden(host, false);
+  } else {
+    hideEl(host);
+    setRepliesHidden(host, true);
+  }
 }
 
 function collapseComment(host: CommentHost, reason: string) {
@@ -150,6 +212,7 @@ function collapseComment(host: CommentHost, reason: string) {
   const parent = host.parentNode;
   if (!parent) {
     hideEl(host);
+    setRepliesHidden(host, true);
     return;
   }
   const ph = document.createElement('div');
@@ -176,7 +239,7 @@ function markComment(host: CommentHost, reason: string) {
   let mk = host.__bfbCmtMk;
   if (mk && mk.isConnected) {
     const t = mk.querySelector('.tx');
-    if (t) t.textContent = '🔍 审查模式 · 命中：' + reason + '（未隐藏，仅标记）';
+    if (t) t.textContent = '审查模式 · ' + displayReason(reason);
     return;
   }
   const parent = host.parentNode;
@@ -190,7 +253,7 @@ function markComment(host: CommentHost, reason: string) {
   const tx = document.createElement('span');
   tx.className = 'tx';
   tx.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-  tx.textContent = '🔍 审查模式 · 命中：' + reason + '（未隐藏，仅标记）';
+  tx.textContent = '审查模式 · ' + displayReason(reason);
   mk.appendChild(tx);
   parent.insertBefore(mk, host);
   host.__bfbCmtMk = mk;
@@ -231,6 +294,7 @@ const processComment = safe('processComment', function (host: CommentHost, isSub
     if (CONFIG.reviewMode) {
       removeCmtPlaceholder(host);
       showEl(host);
+      setRepliesHidden(host, false);
       markComment(host, reason); // 与视频卡一致：看得见的标签 + 原因，而不是一条看不见的描边
     } else if (CONFIG.comment.collapse) {
       removeCmtMark(host);
@@ -242,22 +306,23 @@ const processComment = safe('processComment', function (host: CommentHost, isSub
       removeCmtPlaceholder(host);
       removeCmtMark(host);
       showEl(host);
+      setRepliesHidden(host, false);
     } else {
       removeCmtPlaceholder(host);
       removeCmtMark(host);
       hideEl(host);
+      setRepliesHidden(host, true);
     }
     if (!host.__bfbCmtHit) {
       host.__bfbCmtHit = true;
-      recordBlock(reason, { up: c.uname, title: cmtCleanMsg(c.message, isSub).slice(0, 40) }, 'CMT');
+      recordBlock(reason, { up: c.uname, uid: c.mid != null ? String(c.mid) : '', title: cmtCleanMsg(c.message, isSub).slice(0, 40) }, 'CMT');
     }
   } else {
     // 不命中：撤销之前可能的隐藏/折叠/标记（规则放宽后恢复）
     removeCmtPlaceholder(host);
     removeCmtMark(host);
     showEl(host);
-    host.style.removeProperty('outline');
-    host.removeAttribute('title');
+    setRepliesHidden(host, false);
     host.__bfbCmtHit = false;
     host.__bfbCmtExpanded = false;
   }
@@ -268,12 +333,11 @@ function revertComments() {
   for (const root of shadowRoots) {
     const host = hostOf(root);
     if (!host || !isCommentTag(host.tagName)) continue;
-    if (host.__bfbCmtHit || host.__bfbCmtPh || host.__bfbCmtMk || isHidden(host) || host.style.outline) {
+    if (host.__bfbCmtHit || host.__bfbCmtPh || host.__bfbCmtMk || isHidden(host)) {
       removeCmtPlaceholder(host);
       removeCmtMark(host);
       showEl(host);
-      host.style.removeProperty('outline');
-      host.removeAttribute('title');
+      setRepliesHidden(host, false);
       host.__bfbCmtHit = false;
       host.__bfbCmtExpanded = false;
       host.__bfbCmtV = undefined;
@@ -282,6 +346,8 @@ function revertComments() {
 }
 let lastCmtDiag = '';
 export function scanComments(): void {
+  health.commentRoots = commentRoots.size; // 自检旁证：评论组件标签/attachShadow 钩子是否还认得出
+  health.commentHostSeen = !!document.querySelector('bili-comments');
   if (!CONFIG.enabled || !CONFIG.comment.enabled) {
     revertComments(); // 关闭时恢复曾隐藏的评论
     return;

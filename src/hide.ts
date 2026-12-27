@@ -23,11 +23,7 @@ export function showEl(el: HTMLElement): void {
   const h = el as Hidable;
   const saved = h.__bfbDisp;
   h.__bfbDisp = null;
-  if (!saved) {
-    // 没存档 = 我们没藏过它。此时若内联上有 display 那是站点自己的，不能动。
-    if (h.style.getPropertyValue('display') === 'none') h.style.removeProperty('display');
-    return;
-  }
+  if (!saved) return; // 未经本脚本隐藏的站点样式也可能是 none
   if (saved.value) h.style.setProperty('display', saved.value, saved.priority);
   else h.style.removeProperty('display');
 }

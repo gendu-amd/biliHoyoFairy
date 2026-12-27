@@ -1,0 +1,11 @@
+! app: biliHoyoFairy
+! format: 1
+! title: 旅行与摄影订阅示例
+! description: 展示标题、分区、视频标签和作者简介的写法。使用前请按需修改。
+! expires: 1d
+! 标题规则只匹配视频标题。tag: 和 bio: 需开启联网过滤。
+kw:title:周末旅行攻略
+kw:title:/摄影器材.*推荐/
+part:出行示例分区
+tag:旅行摄影
+bio:摄影器材合作

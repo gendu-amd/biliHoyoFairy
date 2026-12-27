@@ -33,7 +33,7 @@ export const riskGuard = {
     this.until = Date.now() + backoff;
     if (!wasBlocked) {
       logErr('风控熔断', `code ${code}，暂停联网 ${Math.round(backoff / 1000)}s`);
-      toast(`⚠️ 触发 B 站风控(code ${code})，已暂停联网 ${Math.round(backoff / 1000)} 秒以保护账号`, 'error');
+      toast(`B 站请求受限，暂停相关请求 ${Math.round(backoff / 1000)} 秒`, 'error');
     }
   },
 };
@@ -141,7 +141,9 @@ function cachedGet(cache: Map<string, any>, cap: number, ns: string, key: string
   const settle = (d: any) => {
     const cbs = inflight.get(flightKey) || [];
     inflight.delete(flightKey);
-    for (const f of cbs) f(d);
+    for (const f of cbs) {
+      try { f(d); } catch (error) { logErr('API 回调', error); }
+    }
   };
   apiEnqueue((done) => {
     gmGet(url, (j) => {
@@ -160,7 +162,6 @@ function cachedGet(cache: Map<string, any>, cap: number, ns: string, key: string
 }
 
 export function fetchView(bvid: string, cb: ApiCb): void {
-  // d.owner.mid 即可反查 uid（cachedUid），无需另设缓存
   cachedGet(API.view, VIEW_CACHE_MAX, 'v:', bvid, 'https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), (j) => j.data, (d) => {
     if (d && d.owner && d.owner.mid && d.owner.name && CONFIG.uidNames[String(d.owner.mid)] === undefined) {
       setUidName(d.owner.mid, d.owner.name); // 持久化（软上限内）：面板按名展示
@@ -184,10 +185,4 @@ export function fetchTags(bvid: string, cb: ApiCb): void {
 
 export function fetchCard(mid: string, cb: ApiCb): void {
   cachedGet(API.card, CARD_CACHE_MAX, 'c:', mid, 'https://api.bilibili.com/x/web-interface/card?mid=' + encodeURIComponent(mid), (j) => j.data, cb);
-}
-
-// 从 view 缓存里同步取 uid（已请求过的 bvid 才有；否则返回空串）。
-export function cachedUid(bvid: string): string {
-  const d = bvid && API.view.get(bvid);
-  return d && d.owner && d.owner.mid ? String(d.owner.mid) : '';
 }

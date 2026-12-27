@@ -12,7 +12,7 @@ import type { PanelSection } from '../ctx';
 // 说人话：「reason: shrink」对用户毫无信息量。
 const REASON_TEXT: Record<string, string> = {
   upgrade: '脚本升级前',
-  shrink: '⚠ 规则条数骤降前',
+  shrink: '规则大量减少前',
   restore: '恢复操作前',
 };
 
@@ -21,8 +21,8 @@ export const backupsSection: PanelSection = {
   render(host, ctx) {
     const sec = document.createElement('div');
     sec.className = 'sec';
-    sec.innerHTML = `<label>🗂 配置备份（自动，最近 5 份）</label>
-      <div class="hint">升级前、规则条数骤降前会自动存一份，供出岔子时回滚。本地兜底，<b>不能替代</b>「导出为文件」。</div>
+    sec.innerHTML = `<label>配置备份</label>
+      <div class="hint">升级、恢复配置或规则大量减少前，自动在脚本内保留最近 5 份备份。</div>
       <div id="bfb-bk-list" style="margin-top:6px"></div>`;
     host.appendChild(sec);
     const listEl = q(sec, '#bfb-bk-list');
@@ -33,7 +33,7 @@ export const backupsSection: PanelSection = {
       if (!list.length) {
         const e = document.createElement('div');
         e.className = 'empty';
-        e.textContent = '（暂无备份。首次安装、或安装后还没升级过时是正常的）';
+        e.textContent = '暂无备份';
         listEl.appendChild(e);
         return;
       }
@@ -51,15 +51,15 @@ export const backupsSection: PanelSection = {
 
         const btn = document.createElement('button');
         btn.className = 'log-undo';
-        btn.textContent = '↩恢复';
+        btn.textContent = '恢复';
         btn.title = '用这份备份覆盖当前配置（覆盖前会先把当前状态也备份一次）';
         btn.onclick = () => {
           confirmModal(
-            `用这份备份覆盖当前配置？\n\n备份时间：${when}\n含规则：${b.rules} 条\n\n当前配置会先被自动备份一次，所以这一步也是可撤销的。`,
-            { title: '恢复配置备份', okText: '恢复' }
+            `用这份备份覆盖当前配置？\n\n备份时间：${when}\n含规则：${b.rules} 条\n\n恢复前会自动备份当前配置。`,
+            { title: '恢复配置备份', okText: '恢复', danger:true }
           ).then((ok) => {
             if (!ok) return;
-            if (!restoreBackup(b)) return toast('恢复失败：这份备份的内容已损坏或被清理', 'error');
+            if (!restoreBackup(b)) return toast('备份不可用，请选择其他备份', 'error');
             rescanAfterRuleChange();
             updateBadge();
             ctx.rerender();

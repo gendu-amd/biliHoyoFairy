@@ -102,12 +102,12 @@ describe('apiNeeds：按启用的联网维度推导要拉的接口', () => {
     rebuildRules();
     expect(apiNeeds().needView).toBe(true);
   });
-  it('UP 简介 → needCard 且连带 needView', () => {
+  it('UP 简介 → needCard；view 由 evaluateApi 按是否有 UID 临时决定', () => {
     CONFIG.block.upBio.push('恰饭');
     rebuildRules();
     const n = apiNeeds();
     expect(n.needCard).toBe(true);
-    expect(n.needView).toBe(true);
+    expect(n.needView).toBe(false);
   });
 });
 

@@ -1,6 +1,6 @@
 // 开关/数值控件绑定，以及「按描述表渲染一组列表字段」——新增一类过滤 = 表里加一行。
 import { CONFIG, saveConfig } from '../../config';
-import { chipModel, upModel } from './models';
+import { chipModel, personModel, upModel } from './models';
 import { renderListField } from './list';
 
 // 支持 checkbox / select / number。obj 为目标对象（CONFIG / CONFIG.block / CONFIG.comment）。
@@ -14,6 +14,10 @@ export interface BindOpts {
 export function bindControl<T extends object, K extends keyof T & string>(root: Element | Document, id: string, obj: T, key: K, opts: BindOpts = {}): void {
   const el = root.querySelector<HTMLInputElement | HTMLSelectElement>('#' + id);
   if (!el) return; // 该控件不在本次渲染的分区里（分区可按开关裁剪），静默跳过
+  if (!el.hasAttribute('aria-label')) {
+    const label = el.closest('.switch')?.textContent?.trim() || el.closest('tr')?.firstElementChild?.textContent;
+    if (label) el.setAttribute('aria-label',label);
+  }
   const isCheck = el instanceof HTMLInputElement && el.type === 'checkbox';
   if (isCheck) el.checked = !!obj[key];
   else el.value = obj[key] != null ? String(obj[key]) : opts.number ? '0' : '';
@@ -56,20 +60,24 @@ export function renderFields(host: HTMLElement, defs: FieldDef[]): void {
       renderListField(host, {
         label: f.label,
         hint: f.hint,
-        placeholder: '输入 UP 名 或 UID（纯数字自动识别）',
-        inputTitle: '可一次粘贴多条，用逗号或换行分隔；纯数字按 UID，其余按 UP 名',
+        placeholder: '输入 UP 主名称或 UID',
+        inputTitle: '纯数字按 UID 识别，其他内容按 UP 主名称识别',
         model: upModel(CONFIG.block.upNames, CONFIG.block.uids, 'block.upNames', 'block.uids'),
       });
       return;
     }
+    const path = `${f.scope === 'allow' ? 'allow' : 'block'}.${f.key}`;
     const arr = listOf(f.scope === 'allow' ? CONFIG.allow : CONFIG.block, f.key);
     renderListField(host, {
       label: f.label,
       hint: f.hint,
       placeholder: f.placeholder,
+      fieldKey: f.key,
       isAllow: f.scope === 'allow',
-      inputTitle: f.groupMode ? '输入一组标签，用空格或逗号分隔，表示同时含这些标签才拦' : '可一次粘贴多条，用逗号或换行分隔',
-      model: chipModel(arr, f.groupMode, `${f.scope === 'allow' ? 'allow' : 'block'}.${f.key}`),
+      inputTitle: f.groupMode ? '用空格或逗号分隔同一组内的标签' : '可一次粘贴多条，用逗号或换行分隔',
+      model: f.key === 'upNames' || f.key === 'uids'
+        ? personModel(arr, path, f.key === 'uids')
+        : chipModel(arr, f.groupMode, path),
     });
   });
 }

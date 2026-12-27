@@ -11,6 +11,7 @@ export interface FieldEntry {
 
 /** 列表字段的数据适配器。组件只认这个接口——新增一类名单 = 写一个 model，不动组件。 */
 export interface FieldModel {
+  people?: 'name' | 'uid' | 'mixed';
   count(): number;
   entries(): FieldEntry[];
   clear(): void;
@@ -22,12 +23,15 @@ export interface FieldModel {
 }
 
 export interface ListFieldOpts {
+  fieldKey?: string;
   label: string;
   model: FieldModel;
   hint?: string;
   placeholder?: string;
   inputTitle?: string;
   isAllow?: boolean;
+  /** 订阅规则归来源所有，本地只支持查看、筛选与停用。 */
+  subscription?: boolean;
 }
 
 // 规则语法速查（写死的静态文案，不含用户数据，可直接 innerHTML）。

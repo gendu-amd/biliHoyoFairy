@@ -58,6 +58,14 @@ describe('parseSubscription：JSON 格式', () => {
     const { rules } = parseSubscription('{"config":{"block":{"keywords":["a","b"]}}}');
     expect(rules.keywords).toEqual(['a', 'b']);
   });
+  it('允许显式清空，拒绝无效响应', () => {
+    expect(parseSubscription('{"rules":{}}').rules).toEqual({});
+    expect(parseSubscription('{"rules":{"uids":[]}}').rules).toEqual({});
+    expect(parseSubscription('# 仅注释\n示例').rules).toEqual({ keywords: ['示例'] });
+    for (const text of ['! title: empty', '# 注释', 'Bad Gateway', '503 Service Unavailable', '<html>网关错误</html>', '[]', '{"message":"error"}',
+      '{"rules":{"uids":42}}', '{"rules":{"uids":[123]}}', '{"rules":{"unknown":[]}}'])
+      expect(() => parseSubscription(text)).toThrow();
+  });
   it('未知维度被忽略', () => {
     const { rules } = parseSubscription('{"rules":{"enabled":["x"],"uids":["1"]}}');
     expect((rules as any).enabled).toBeUndefined();
@@ -87,6 +95,7 @@ describe('sanitizeSubRules', () => {
   });
   it('正则维度上限 5000', () => {
     const many = Array.from({ length: 6000 }, (_, i) => 'k' + i);
-    expect(sanitizeSubRules({ keywords: many }).keywords!.length).toBe(5000);
+    expect(() => sanitizeSubRules({ keywords: many })).toThrow(/5000/);
+    expect(sanitizeSubRules({ keywords: many.slice(0, 5000) }).keywords).toHaveLength(5000);
   });
 });

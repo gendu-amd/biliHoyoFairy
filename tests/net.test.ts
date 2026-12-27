@@ -248,7 +248,7 @@ describe('rewriteRequestUrl：不改写已签名(WBI)请求', () => {
     const url = RCMD + '&w_rid=deadbeef&wts=1700000000';
     expect(rewriteRequestUrl(url)).toBe(url);
     expect(health.signedSkipped).toBe(1);
-    expect(healthReport().some((s) => s.includes('w_rid'))).toBe(true);
+    expect(healthReport().some((s) => s.includes('签名'))).toBe(true);
   });
 
   it('未签名的旧路径照常改写，不计数', () => {

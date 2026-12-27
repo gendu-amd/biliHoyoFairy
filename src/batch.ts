@@ -1,33 +1,57 @@
-// 名单批量解析（纯逻辑，无 DOM）：把粘贴/文件/URL 来的一批文本解析成 UID 与 UP 名两组。
-// 拆分（空格/逗号/换行/分号/顿号）→ 纯数字或 uid: 前缀=UID，up: 前缀或其它=名称；跳过 ! # 注释行首。
-
+// 名单可来自粘贴、文件或网址。不能把说明、配置或别的订阅维度里的数字当作账号目标。
 export interface ParsedNameList {
   uids: string[];
   names: string[];
 }
 
 export function parseNameList(raw: string): ParsedNameList {
-  const uids: string[] = [];
+  const text = raw.trim();
+  const uids = new Set<string>();
   const names: string[] = [];
-  const seen = new Set<string>();
-  const addUid = (u: string) => {
-    if (!seen.has(u)) {
-      seen.add(u);
-      uids.push(u);
-    }
+  const addUid = (uid: string) => {
+    if (!/^[1-9]\d*$/.test(uid)) throw new Error('UID 应为不带前导零的正整数');
+    uids.add(uid);
   };
-  String(raw || '')
-    .split(/[\s,，;；、]+/)
-    .forEach((tok) => {
-      const t = (tok || '').trim();
-      if (!t || t[0] === '!' || t[0] === '#') return;
-      let m;
-      if ((m = t.match(/^uid:\s*(\d+)$/i))) addUid(m[1]);
-      else if ((m = t.match(/^up:\s*(.+)$/i))) {
-        const nm = m[1].trim();
-        if (nm) names.push(nm);
-      } else if (/^\d{3,}$/.test(t)) addUid(t);
-      else names.push(t);
-    });
-  return { uids, names };
+
+  if (/^[{[]/.test(text)) {
+    let obj;
+    try {
+      obj = JSON.parse(text);
+    } catch {
+      throw new Error('无法解析名单，请检查 JSON 格式');
+    }
+    if (obj.config || obj.block) throw new Error('规则配置请用「导入与导出 → 从文件导入」');
+    const rules = obj.rules;
+    if (!rules || (!Array.isArray(rules.uids) && !Array.isArray(rules.upNames)) ||
+        Object.keys(rules).some(key => key !== 'uids' && key !== 'upNames')) {
+      throw new Error('仅支持含 UID 或 UP 主名称的名单。完整订阅请用「规则订阅」');
+    }
+    for (const dim of ['uids', 'upNames']) {
+      const entries = rules[dim];
+      if (entries === undefined) continue;
+      if (!Array.isArray(entries)) throw new Error('名单字段应为字符串数组');
+      for (const value of entries) {
+        if (typeof value !== 'string' || !value.trim()) throw new Error('名单条目应为非空字符串');
+        if (dim === 'uids') addUid(value.trim());
+        else names.push(value.trim());
+      }
+    }
+  } else {
+    for (const rawLine of text.split(/[\r\n]+/)) {
+      const line = rawLine.trim().replace(/(?:^|[\s,，;；、])[!#].*$/, '').trim();
+      if (!line) continue;
+      if (/^[<{[]|^(?:kw|tag|bv|part|bio|title)\s*:/i.test(line))
+        throw new Error('请载入纯文本名单，完整订阅请用「规则订阅」');
+      for (const token of line.split(/[\s,，;；、]+/)) {
+        if (!token) continue;
+        if (/^uid:/i.test(token)) addUid(token.slice(4));
+        else if (/^up:/i.test(token)) {
+          if (token.length === 3) throw new Error('请在 up: 后紧接名称');
+          names.push(token.slice(3));
+        } else if (/^\d{3,}$/.test(token)) addUid(token);
+        else names.push(token);
+      }
+    }
+  }
+  return { uids: [...uids], names };
 }

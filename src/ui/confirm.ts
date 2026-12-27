@@ -1,6 +1,7 @@
 // 样式化弹窗：替代原生 confirm()/prompt()，与面板同风格。支持键盘（Esc 取消 / Enter 确认）、点击遮罩取消、
 // 危险操作默认聚焦「取消」。挂在 document.body（与 toast/panel 同级，样式由 GM_addStyle 提供，含暗色）。
 interface ConfirmOpts {
+  anchor?: HTMLElement;
   title?: string;
   okText?: string;
   cancelText?: string;
@@ -17,12 +18,13 @@ let current: { close: () => void } | null = null;
 
 // 通用底座：统一处理遮罩/键盘/焦点/清理/叠加；fill() 负责往弹窗里塞正文+按钮并返回取值器与初始焦点。
 // 结果：确定 → fill 的 value()；取消/Esc/点遮罩 → null。
-function baseModal<T>(
+export function baseModal<T>(
   opts: ConfirmOpts,
   fill: (box: HTMLElement, submit: () => void, cancel: () => void) => { focus?: HTMLElement; value: () => T }
 ): Promise<T | null> {
   return new Promise((resolve) => {
     if (current) current.close(); // 叠加：先收掉旧弹窗（移除监听 + resolve(null)）
+    const previous = document.activeElement;
     const back = document.createElement('div');
     back.className = 'bfb-modal-back';
     const box = document.createElement('div');
@@ -32,6 +34,7 @@ function baseModal<T>(
     const title = document.createElement('div');
     title.className = 'bfb-modal-title';
     title.textContent = opts.title || '确认操作';
+    box.setAttribute('aria-label', title.textContent);
     box.appendChild(title);
 
     let done = false;
@@ -41,6 +44,7 @@ function baseModal<T>(
       done = true;
       document.removeEventListener('keydown', onKey, true);
       back.remove();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({preventScroll:true});
       if (current === ctl) current = null;
       resolve(v);
     };
@@ -48,14 +52,21 @@ function baseModal<T>(
     const submit = () => settle(valueGetter());
     const cancel = () => settle(null);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.isComposing) return;
+      e.stopPropagation();
+      if (e.key === 'Tab') {
+        const items = Array.from(box.querySelectorAll<HTMLElement>('input:enabled,button:enabled,select:enabled'));
+        const i = items.indexOf(document.activeElement as HTMLElement);
         e.preventDefault();
-        e.stopPropagation();
+        items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
         cancel();
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        e.stopPropagation();
-        submit();
+        const el = document.activeElement;
+        if (el instanceof HTMLButtonElement && box.contains(el)) el.click();
+        else if (!opts.danger && !(el instanceof HTMLSelectElement) && box.contains(el)) submit();
       }
     };
 
@@ -68,6 +79,15 @@ function baseModal<T>(
       if (e.target === back) cancel(); // 点遮罩（非弹窗本体）= 取消
     };
     document.addEventListener('keydown', onKey, true);
+    if (opts.anchor) {
+      back.classList.add('bfb-anchored');
+      const r = opts.anchor.getBoundingClientRect();
+      const gap = 6;
+      const below = r.bottom + gap;
+      const top = below + box.offsetHeight <= innerHeight - gap ? below : r.top - gap - box.offsetHeight;
+      box.style.left = Math.max(gap, Math.min(r.left, innerWidth - box.offsetWidth - gap)) + 'px';
+      box.style.top = Math.max(gap, Math.min(top, innerHeight - box.offsetHeight - gap)) + 'px';
+    }
     (filled.focus || box).focus();
   });
 }
@@ -118,4 +138,60 @@ export function promptModal(message: string, opts: PromptOpts = {}): Promise<str
     box.appendChild(btns);
     return { focus: input, value: () => input.value };
   });
+}
+
+// 返回原始对象的子集，不能从可编辑的页面文本或属性读回 UID。
+export function chooseAccounts<T extends { uid: string | number; name?: string; source?: string }>(
+  targets: T[], note: string
+): Promise<T[] | null> {
+  return baseModal<T[]>({title:'确认账号拉黑', danger:true}, (box, submit, cancel) => {
+    const msg = document.createElement('div');
+    msg.className = 'bfb-modal-msg';
+    msg.textContent = note;
+    const list = document.createElement('div');
+    list.className = 'bfb-targets';
+    const boxes = targets.map(t => {
+      const row = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = true;
+      row.append(check, ' ' + (t.name || '') + '  UID ' + t.uid + ' · ' + t.source);
+      list.append(row);
+      return check;
+    });
+    const selected = () => targets.filter((_, i) => boxes[i].checked);
+    const {btns, ok} = mkBtns({danger:true}, submit, cancel);
+    const apply = btns.lastElementChild as HTMLButtonElement;
+    const update = () => {
+      const count = selected().length;
+      apply.disabled = !count;
+      apply.textContent = '拉黑 ' + count + ' 人';
+    };
+    list.onchange = update;
+    update();
+    box.append(msg, list, btns);
+    return {focus:ok, value:selected};
+  });
+}
+
+// 从卡片直接发起的联合投稿拉黑没有常驻面板，提供同样可停止的进度。
+export function accountProgress(total: number, stop: () => void) {
+  const message = document.createElement('div');
+  message.className = 'bfb-modal-msg';
+  message.setAttribute('role', 'status');
+  const update = (done: number, paused: boolean) => {
+    message.textContent = (paused ? '风控暂停' : '拉黑中') + ' · ' + done + ' / ' + total;
+  };
+  update(0, false);
+  let finish: () => void = () => {};
+  baseModal<boolean>({title:'联合投稿账号'}, (box, submit, cancel) => {
+    finish = submit;
+    const button = document.createElement('button');
+    button.className = 'bfb-modal-btn ghost';
+    button.textContent = '停止后续请求';
+    button.onclick = cancel;
+    box.append(message, button);
+    return {focus:button, value:() => true};
+  }).then(completed => { if (!completed) stop(); });
+  return {update,close:finish};
 }

@@ -3,9 +3,11 @@
 type Action = () => void;
 
 let _refreshPanelIfOpen: Action = () => {};
-let _openPanel: Action = () => {};
+export type Destination = "presets" | "allow" | "comment" | "log";
+type Open = (target?: Destination) => void;
+let _openPanel: Open = () => {};
 
-export function setPanelHooks(h: { refreshPanelIfOpen?: Action; openPanel?: Action }): void {
+export function setPanelHooks(h: { refreshPanelIfOpen?: Action; openPanel?: Open }): void {
   if (h.refreshPanelIfOpen) _refreshPanelIfOpen = h.refreshPanelIfOpen;
   if (h.openPanel) _openPanel = h.openPanel;
 }
@@ -13,6 +15,6 @@ export function setPanelHooks(h: { refreshPanelIfOpen?: Action; openPanel?: Acti
 export function refreshPanelIfOpen(): void {
   _refreshPanelIfOpen();
 }
-export function openPanel(): void {
-  _openPanel();
+export function openPanel(target?: Destination): void {
+  _openPanel(target);
 }

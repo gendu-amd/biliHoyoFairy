@@ -1,0 +1,24 @@
+{
+  "app": "biliHoyoFairy",
+  "format": 1,
+  "meta": {
+    "title": "旅行与摄影订阅示例",
+    "description": "展示标题、分区、视频标签和作者简介的写法。使用前请按需修改。",
+    "expires": "1d"
+  },
+  "rules": {
+    "keywords": [
+      "title:周末旅行攻略",
+      "title:/摄影器材.*推荐/"
+    ],
+    "partitions": [
+      "出行示例分区"
+    ],
+    "tags": [
+      "旅行摄影"
+    ],
+    "upBio": [
+      "摄影器材合作"
+    ]
+  }
+}

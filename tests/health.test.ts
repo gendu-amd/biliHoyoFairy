@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { health, likesDataWarning, healthReport, healthNotes, healthSummary, healthDegraded, markHealthReady, timed, timingReport, setTimingEnabled } from '../src/health';
+import { filterStatus, health, likesDataWarning, healthReport, healthNotes, healthSummary, healthDegraded, markHealthReady, timed, timingReport, setTimingEnabled, selectorCanary } from '../src/health';
 
 function reset() {
   health.apiSeen = 0;
@@ -10,6 +10,9 @@ function reset() {
   health.cardsSeen = 0;
   health.signedSkipped = 0;
   health.feedLikes = 0;
+  health.commentRoots = 0;
+  health.commentHostSeen = false;
+  health.styleHideMatched = 0;
 }
 
 describe('health.noteRequest', () => {
@@ -56,7 +59,7 @@ describe('healthReport 不误报', () => {
     health.cardsSeen = 28;
     expect(healthReport()).toEqual([]);
     expect(healthNotes()).toHaveLength(1);
-    expect(healthNotes()[0]).toContain('尚未发生推荐流接口请求');
+    expect(healthNotes()[0]).toContain('尚未收到推荐请求');
   });
 
   it('发生了形似推荐流的请求却一个都没命中 → 报警（路径变更）', () => {
@@ -79,7 +82,7 @@ describe('healthReport 不误报', () => {
   it('一张卡都没识别到 → 报警（选择器失效）', () => {
     health.feedMatched = 1;
     health.feedParsed = 1;
-    expect(healthReport().some((x) => x.includes('卡片选择器'))).toBe(true);
+    expect(healthNotes().some((x) => x.includes('尚未识别到页面视频卡片'))).toBe(true);
   });
 
   it('拦截层正常工作时既无警告也无中性说明', () => {
@@ -152,13 +155,13 @@ describe('healthDegraded：角标该不该变黄', () => {
     expect(healthDegraded()).toBe(false);
   });
 
-  it('一张视频卡都没识别到 → 变色（DOM 兜底层失效）', () => {
+  it('仅缺少卡片不足以判定异常', () => {
     markHealthReady();
     health.feedLike = 3;
     health.feedMatched = 3;
     health.feedParsed = 3;
     health.cardsSeen = 0;
-    expect(healthDegraded()).toBe(true);
+    expect(healthDegraded()).toBe(false);
   });
 });
 
@@ -204,7 +207,7 @@ describe('likesDataWarning：点赞数据缺失要报出来', () => {
   it('设了点赞规则、判定过数据、却一条都没带点赞数 → 报警', () => {
     health.feedItems = 30;
     health.feedLikes = 0;
-    expect(likesDataWarning(true)).toContain('没有一条带点赞数');
+    expect(likesDataWarning(true)).toContain('未提供点赞数');
   });
 
   it('接口给了点赞数 → 不报', () => {
@@ -222,5 +225,48 @@ describe('likesDataWarning：点赞数据缺失要报出来', () => {
   it('还没判定过任何数据 → 不报（首屏 SSR 时下结论全是误报）', () => {
     health.feedItems = 0;
     expect(likesDataWarning(true)).toBeNull();
+  });
+});
+
+
+describe('selector canary', () => {
+  beforeEach(reset);
+
+  it('卡片/评论组件是否认得出', () => {
+    expect(selectorCanary()).toEqual({ cards: false, comments: null });
+    health.cardsSeen = 1;
+    health.commentHostSeen = true;
+    health.commentRoots = 0;
+    expect(selectorCanary()).toEqual({ cards: true, comments: false });
+    health.commentRoots = 2;
+    expect(selectorCanary()).toEqual({ cards: true, comments: true });
+  });
+
+  it('评论组件在但 shadow root 抓不到时给出提示', () => {
+    health.commentHostSeen = true;
+    health.commentRoots = 0;
+    expect(healthNotes().some((x) => x.includes('评论区尚未就绪'))).toBe(true);
+  });
+});
+
+describe('运行状态', () => {
+  beforeEach(reset);
+  it('没有数据时保持中性，零命中也可以正常', () => {
+    health.apiSeen = 20;
+    expect(filterStatus(true, false).title).toBe('暂无数据');
+    health.cardsSeen = 3;
+    expect(filterStatus(true, false).title).toBe('未发现异常');
+  });
+  it('暂停优先于本页历史异常', () => {
+    health.feedLike = 1;
+    expect(filterStatus(true, false).title).toBe('部分功能受限');
+    expect(filterStatus(false, false).title).toBe('已暂停');
+  });
+  it('仅在用到缺失的点赞数时提示受限', () => {
+    health.feedItems = 8;
+    expect(filterStatus(true, false).title).toBe('未发现异常');
+    expect(filterStatus(true, true).title).toBe('部分功能受限');
+    health.feedLikes = 3;
+    expect(filterStatus(true, true).title).toBe('未发现异常');
   });
 });

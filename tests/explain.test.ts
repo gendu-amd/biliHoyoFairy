@@ -147,3 +147,21 @@ describe('拦截原因带上具体规则', () => {
     expect(matchRule(card({ title: '原神 攻略' }))).toBeNull();
   });
 });
+
+it('繁简归一后正则命中与原因回查使用相同文本', () => {
+  CONFIG.tradNorm = true;
+  CONFIG.block.keywords = ['title:/摄影/'];
+  rebuildRules();
+  expect(matchRule(card({ title: '攝影教學' }))).toBe('关键词:/摄影/');
+});
+
+it('多个作用域共用同一命中原因时，不猜测要删除的规则', () => {
+  CONFIG.block.keywords = ['up:旅行', 'title:旅行'];
+  rebuildRules();
+  const reason = matchRule(card({ title: '旅行日记' }))!;
+  expect(reason).toBe('关键词:旅行');
+  expect(locateRule(reason)).toBeNull();
+  CONFIG.disabled['block.keywords'] = ['up:旅行'];
+  rebuildRules();
+  expect(locateRule(reason)).toEqual({ field: 'keywords', line: 'title:旅行' });
+});

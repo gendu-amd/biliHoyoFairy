@@ -1,13 +1,15 @@
 // 规则匹配引擎（白名单优先 + 维度注册表）。拦截层与 DOM 层共用同一套规则，数据源不同、判定一致。
 // M（编译后的匹配器）与 ruleVersion 是共享可变状态，经 rebuildRules 重建；以 ESM 实时绑定导出，
 // 其它模块 import 后读到的是最新值（切勿解构后缓存）。
-import { CONFIG, isRuleDisabled } from '../config';
-import { compileScopedKeywords, compileLines, kwHit, kwWhich, textHit, whichHit, lc, ruleLines, configureFuzzy, configureTradNorm } from './normalize';
+import { CONFIG, isRuleDisabled, subRulePath } from '../config';
+import { compileScopedKeywords, compileLines, normMatch, kwHit, kwWhich, textHit, whichHit, lc, ruleLines, configureFuzzy, configureTradNorm } from './normalize';
 import type { Matcher, ScopedKw, KwScope } from './normalize';
-import type { CardInfo } from '../cardinfo';
-import { collectSubRules } from '../subscriptions/store';
+import { DYNAMIC_TYPE_LABELS, type CardInfo } from '../cardinfo';
+import { searchBluntReason, isSearchPage, searchTerms } from '../search';
+import { collectSubRules, collectSubRuleEntries } from '../subscriptions/store';
 import { SUB_DIMS } from '../subscriptions/parse';
 import type { SubDim, SubRules } from '../subscriptions/parse';
+import { VIDEO_RULE_DIMS, COMMENT_RULE_DIMS } from '../rule-dims';
 
 // 关键时序：必须在下方首次 buildMatchers() 之前接好 fuzzy 取值器，否则初始匹配器会以 fuzzy=false 编译，
 // 导致首屏（网络层过滤 + 首次扫描）对默认开启的反绕过匹配失效，直到某次 rebuildRules 才纠正。
@@ -26,7 +28,7 @@ function userAndSubLines(dim: RuleListField, sub: SubRules): string[] {
   return isSubDim(dim) ? own.concat(ruleLines(sub[dim])) : own;
 }
 
-// 编译时剔掉被停用的行。停用不作用于订阅规则——订阅本来就整条可开关，逐条停用没有撤销入口。
+// 本地规则按名单路径过滤，订阅规则由 collectSubRules 按来源过滤。
 function activeLines(path: string, lines: unknown): string[] {
   const arr = ruleLines(lines);
   return CONFIG.disabled[path] ? arr.filter((l) => !isRuleDisabled(path, l)) : arr;
@@ -47,9 +49,17 @@ export interface Matchers {
   blockUpNameMap: Map<string, string>;
   allowUidSet: Set<string>;
   allowUpNameSet: Set<string>;
+  allowBvidSet: Set<string>;
+  allowTag: Matcher;
+  allowPartition: Matcher;
   cmtKw: Matcher;
   cmtUserKw: Matcher;
-  cmtUserSet: Set<string>;
+  // lc(评论用户名) -> 规则原行。与 blockUpNameMap 同理：原因串必须报「规则行」，
+  // 否则大小写只差时 locateCommentRule 反查不到，评论规则的「删规则」会静默消失。
+  cmtUserMap: Map<string, string>;
+  cmtUidSet: Set<string>;
+  cmtAllowUidSet: Set<string>;
+  cmtAllowNameSet: Set<string>;
   needUid: boolean;
   tagActive: boolean;
   upBioActive: boolean;
@@ -81,7 +91,10 @@ export function buildMatchers(): Matchers {
   const u = (dim: RuleListField) => userAndSubLines(dim, sub);
   const blockUidSet = strSet(u('uids'));
   const allowUidSet = strSet(activeLines('allow.uids', CONFIG.allow.uids));
+  const allowBvidSet = strSet(activeLines('allow.bvids', CONFIG.allow.bvids));
   const blockTag = compileLines(u('tags'));
+  const allowTag = compileLines(activeLines('allow.tags', CONFIG.allow.tags));
+  const allowPartition = compileLines(activeLines('allow.partitions', CONFIG.allow.partitions));
   const dualTags = compileDualTags(u('dualTags'));
   const upBio = compileLines(u('upBio'));
   return {
@@ -96,15 +109,25 @@ export function buildMatchers(): Matchers {
     blockUpNameMap: new Map(ruleLines(u('upNames')).map((x) => [lc(x), x.trim()] as [string, string]).filter(([k]) => k)),
     allowUidSet,
     allowUpNameSet: lcSet(activeLines('allow.upNames', CONFIG.allow.upNames)),
+    allowBvidSet,
+    allowTag,
+    allowPartition,
     // 评论区维度（独立编译）
     cmtKw: compileLines(activeLines('comment.keywords', CONFIG.comment.keywords)),
     cmtUserKw: compileLines(activeLines('comment.userNameKeywords', CONFIG.comment.userNameKeywords)),
-    cmtUserSet: lcSet(activeLines('comment.userNames', CONFIG.comment.userNames)),
+    cmtUserMap: new Map(
+      ruleLines(activeLines('comment.userNames', CONFIG.comment.userNames))
+        .map((x) => [lc(x), x.trim()] as [string, string])
+        .filter(([k]) => k)
+    ),
+    cmtUidSet: new Set(ruleLines(activeLines('comment.uids', CONFIG.comment.uids)).map((x) => x.trim()).filter(Boolean)),
+    cmtAllowUidSet: new Set(ruleLines(activeLines('comment.allowUids', CONFIG.comment.allowUids)).map((x) => x.trim()).filter(Boolean)),
+    cmtAllowNameSet: lcSet(activeLines('comment.allowNames', CONFIG.comment.allowNames)),
     // 是否存在 UID 规则：决定扫描时要不要为缺 UID 的卡做昂贵的 innerHTML 兜底解析
     needUid: blockUidSet.size > 0 || allowUidSet.size > 0,
     // API 维度是否需要拉取（含订阅并入的规则）：标签 = 仅当有专门的「视频标签」规则；简介 = 有简介词。
     // 注意：普通关键词只匹配 标题/UP名/分区（本地、免联网），不再隐式触发每张卡的标签请求。
-    tagActive: !blockTag.empty,
+    tagActive: !blockTag.empty || !allowTag.empty,
     upBioActive: !upBio.empty,
   };
 }
@@ -117,12 +140,16 @@ export function rebuildRules(): void {
   ruleVersion++;
 }
 
-export function isWhitelisted(info: CardInfo): boolean {
-  if (kwHit(M.allowKw, 'title', info.title)) return true;
+export function isWhitelisted(info: Partial<CardInfo>, tags?: string[]): boolean {
+  if (kwHit(M.allowKw, 'title', info.title || '')) return true;
   if (info.up && kwHit(M.allowKw, 'up', info.up)) return true;
   if (info.partition && kwHit(M.allowKw, 'part', info.partition)) return true;
   if (info.up && M.allowUpNameSet.has(lc(info.up))) return true;
   if (info.uid && M.allowUidSet.has(info.uid)) return true;
+  if (info.bvid && M.allowBvidSet.has(info.bvid)) return true;
+  if (info.partition && textHit(info.partition, M.allowPartition)) return true;
+  // 标签只有联网维度才拿得到：matchRule 的调用点没有 tags，matchApi 会把当前标签传进来。
+  if (tags && tags.length && tags.some((t) => textHit(t, M.allowTag))) return true;
   return false;
 }
 
@@ -138,6 +165,10 @@ export function isWhitelisted(info: CardInfo): boolean {
 export interface ApiCtx {
   tags: string[];
   view: any;
+  // 原始 UP card 对象（x/web-interface/card 的 data.card）。等级/粉丝/注册时间等新维度
+  // 直接读它，不必每加一个字段就改 ApiCtx。
+  card: any;
+  // 兼容旧维度：card.sign 的快捷字段。
   sign?: string;
 }
 
@@ -155,6 +186,21 @@ export interface ApiDim {
 export const SYNC_DIMS: SyncDim[] = [
   { match: (i) => (CONFIG.hideAd && i.isAd ? '广告卡' : null) },
   { match: (i) => (CONFIG.hideLiveCard && i.isLive ? '直播卡' : null) },
+  // 内容类型：缺字段 = 不命中（DOM/部分接口没有这些信息）。
+  { match: (i) => (CONFIG.hidePgc && i.isPgc ? '番剧/影视' : null) },
+  { match: (i) => (CONFIG.hideCourse && i.isCourse ? '课程' : null) },
+  { match: (i) => (CONFIG.hideArticle && i.isArticle ? '专栏/文章' : null) },
+  { match: (i) => (CONFIG.hideVertical && i.isVertical ? '竖屏' : null) },
+  // 严格搜索：默认关；只看 searchText，拿不到时跳过（DOM 版只剩可见文本，会漏）。
+  { match: (i) => (CONFIG.searchStrict && isSearchPage() ? searchBluntReason(i) : null) },
+  {
+    match: (i) => {
+      if (!i.dynamicType) return null;
+      const list = Array.isArray(CONFIG.hideDynamicTypes) ? CONFIG.hideDynamicTypes : [];
+      if (!list.includes(i.dynamicType)) return null;
+      return '动态类型:' + (DYNAMIC_TYPE_LABELS[i.dynamicType] || i.dynamicType);
+    },
+  },
   // 数值阈值：每项独立，任一命中即拦（不是「同时满足」）。两端都填 = 区间外屏蔽。
   {
     match: (i) => {
@@ -174,6 +220,17 @@ export const SYNC_DIMS: SyncDim[] = [
       return null;
     },
   },
+  // 发布时效：只依赖接口 pubdate；DOM 版通常没有该字段，缺字段跳过而不是判 0。
+  {
+    match: (i) => {
+      const b = CONFIG.block;
+      if (i.pubdate == null || i.pubdate <= 0) return null;
+      const age = (Date.now() / 1000 - i.pubdate) / 86400;
+      if (b.maxAgeDays > 0 && age > b.maxAgeDays) return `发布>${b.maxAgeDays}天`;
+      if (b.minAgeDays > 0 && age < b.minAgeDays) return `发布<${b.minAgeDays}天`;
+      return null;
+    },
+  },
   // 营销号/搬运号：高播放却极低赞（点赞率异常）。仅在拿得到点赞数(feed 层)时判定。
   {
     match: (i) => {
@@ -189,15 +246,17 @@ export const SYNC_DIMS: SyncDim[] = [
   // 仅在确定命中后再 kwWhich 回查一次（每次拦截一次，不是每张卡一次）。
   {
     match: (i) => {
-      const field: KwScope | null = kwHit(M.blockKw, 'title', i.title)
-        ? 'title'
-        : i.up && kwHit(M.blockKw, 'up', i.up)
-          ? 'up'
-          : kwHit(M.blockKw, 'part', i.partition)
-            ? 'part'
-            : null;
+      if (kwHit(M.blockKw, 'title', i.title)) {
+        // 只跳过相等的普通词，继续检查同一标题中的其他黑词和正则。
+        const words = CONFIG.searchMode === 'exempt' && isSearchPage() ? searchTerms() : [];
+        const omit = words.length ? new Set([...words, words.join(' ')].map(normMatch)) : undefined;
+        const hit = whichHit(i.title, M.blockKw.all, omit) || whichHit(i.title, M.blockKw.title, omit);
+        if (hit) return '关键词:' + hit;
+      }
+      const field: KwScope | null = i.up && kwHit(M.blockKw, 'up', i.up)
+        ? 'up' : kwHit(M.blockKw, 'part', i.partition) ? 'part' : null;
       if (!field) return null;
-      const text = field === 'title' ? i.title : field === 'up' ? i.up : i.partition;
+      const text = field === 'up' ? i.up : i.partition;
       const rule = kwWhich(M.blockKw, field, text);
       return rule ? '关键词:' + rule : '关键词';
     },
@@ -249,7 +308,7 @@ export const API_DIMS: ApiDim[] = [
     source: 'tag',
     needs: 'tag',
     active: () => M.tagActive, // 含订阅并入的「视频标签」维度
-    match: (info, ctx) => {
+    match: (_info, ctx) => {
       for (const t of ctx.tags) {
         if (!textHit(t, M.blockTag)) continue;
         // 报「哪条规则」而不是「视频的哪个标签」：规则若是 /正则/ 或部分词，
@@ -263,7 +322,7 @@ export const API_DIMS: ApiDim[] = [
     source: 'tag',
     needs: 'tag',
     active: () => M.dualTags.length > 0,
-    match: (info, ctx) => {
+    match: (_info, ctx) => {
       for (const rule of M.dualTags) {
         if (rule.parts.every((p) => ctx.tags.some((t) => lc(t).includes(p)))) return '双标签:' + rule.src;
       }
@@ -274,19 +333,67 @@ export const API_DIMS: ApiDim[] = [
     source: 'view',
     needs: 'view',
     active: () => CONFIG.hideCharging,
-    match: (info, ctx) => (CONFIG.hideCharging && ctx.view.is_upower_exclusive ? '充电专属' : null),
+    match: (_info, ctx) => (CONFIG.hideCharging && ctx.view.is_upower_exclusive ? '充电专属' : null),
+  },
+  {
+    source: 'card',
+    needs: 'card',
+    active: () => CONFIG.block.minUpLevel > 0 || CONFIG.block.minUpFans > 0 || CONFIG.block.minUpAgeDays > 0,
+    match: (_info, ctx) => {
+      const b = CONFIG.block;
+      const card = ctx.card || {};
+      const level = card.level_info && typeof card.level_info.current_level === 'number' ? card.level_info.current_level : null;
+      const fans = typeof card.fans === 'number' ? card.fans : null;
+      const regtime = typeof card.regtime === 'number' && card.regtime > 0 ? card.regtime : null;
+      const hits: string[] = [];
+      let configured = 0;
+      let available = 0;
+      if (b.minUpLevel > 0) {
+        configured++;
+        if (level != null) {
+          available++;
+          if (level < b.minUpLevel) hits.push(`等级${level}<${b.minUpLevel}`);
+        }
+      }
+      if (b.minUpFans > 0) {
+        configured++;
+        if (fans != null) {
+          available++;
+          if (fans < b.minUpFans) hits.push(`粉丝${fmtFans(fans)}<${fmtFans(b.minUpFans)}`);
+        }
+      }
+      if (b.minUpAgeDays > 0) {
+        configured++;
+        if (regtime != null) {
+          available++;
+          const ageDays = Math.floor(Date.now() / 1000 - regtime) / 86400;
+          if (ageDays < b.minUpAgeDays) hits.push(`注册${Math.max(0, Math.floor(ageDays))}天<${b.minUpAgeDays}`);
+        }
+      }
+      if (!available) return null;
+      // all 模式要求已配置的条件都能拿到数据，否则「缺一项」会被误当成「不满足」或「满足」。
+      if (b.upProfileMode !== 'any' && available < configured) return null;
+      const matched = b.upProfileMode === 'any' ? hits.length > 0 : hits.length === configured;
+      return matched ? `UP画像(${hits.join('、')})` : null;
+    },
   },
   {
     source: 'card',
     needs: 'card',
     active: () => M.upBioActive, // 含订阅并入的简介词
-    match: (info, ctx) => {
+    match: (_info, ctx) => {
       if (M.upBio.empty || !textHit(ctx.sign, M.upBio)) return null;
       const rule = whichHit(ctx.sign, M.upBio);
       return rule ? 'UP简介:' + rule : 'UP简介';
     },
   },
 ];
+
+/** 粉丝数的可读格式（原因串/面板提示用）。 */
+function fmtFans(n: number): string {
+  if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
+  return String(n);
+}
 
 // 原因串的「维度名 → 该规则住在 CONFIG.block 的哪个字段」。
 // 供 UI 从一条屏蔽记录反查到具体规则行、一键删除（误伤自愈）。
@@ -297,46 +404,68 @@ export const API_DIMS: ApiDim[] = [
 // 收窄成这个联合类型后，CONFIG.block[field] 直接就是 string[]，调用方不必再断言。
 export type RuleListField = 'keywords' | 'partitions' | 'upNames' | 'uids' | 'bvids' | 'tags' | 'dualTags' | 'upBio';
 
-export const REASON_RULE_FIELD: Record<string, RuleListField> = {
-  关键词: 'keywords',
-  分区: 'partitions',
-  UP主: 'upNames',
-  UID: 'uids',
-  BV: 'bvids',
-  标签: 'tags',
-  双标签: 'dualTags',
-  UP简介: 'upBio',
-};
+export const REASON_RULE_FIELD: Record<string, RuleListField> = {};
+for (const d of VIDEO_RULE_DIMS) REASON_RULE_FIELD[d.reasonDim] = d.field as RuleListField;
+
+// 评论区可定位规则维度（黑名单，不含开关/阈值）。与视频维度分开：
+// CONFIG.comment 与 CONFIG.block 是两套结构，混进 RuleListField 会让所有消费方都要再判 scope。
+export type CommentRuleField = 'keywords' | 'userNames' | 'userNameKeywords' | 'uids';
+
+export const COMMENT_REASON_FIELD: Record<string, CommentRuleField> = {};
+for (const d of COMMENT_RULE_DIMS) COMMENT_REASON_FIELD[d.reasonDim] = d.field as CommentRuleField;
+
+const COMMENT_FIELD_REASON: Partial<Record<CommentRuleField, string>> = {};
+for (const dim of Object.keys(COMMENT_REASON_FIELD)) COMMENT_FIELD_REASON[COMMENT_REASON_FIELD[dim]] = dim;
+
+/** 评论规则行 -> 命中时会产生的原因串。 */
+export function commentRuleKey(field: CommentRuleField, line: string): string | null {
+  const dim = COMMENT_FIELD_REASON[field];
+  const v = line.trim();
+  if (!dim || !v) return null;
+  return dim + ':' + v;
+}
+
+/** 从评论屏蔽原因反查到 CONFIG.comment 里的原行（供“删规则/停用”）。 */
+export function locateCommentRule(reason: string): { field: CommentRuleField; line: string } | null {
+  const i = reason.indexOf(':');
+  if (i <= 0) return null;
+  const field = COMMENT_REASON_FIELD[reason.slice(0, i)];
+  if (!field) return null;
+  const value = reason.slice(i + 1);
+  for (const line of ruleLines(CONFIG.comment[field])) {
+    if (line.trim() === value) return { field, line };
+  }
+  return null;
+}
 
 // 从一条屏蔽原因反查到用户名单里的**那一行**规则（供 UI 一键删除）。
 // 找不到 = 该规则不在用户自己的名单里，多半来自已启用的订阅——此时不能假装能删。
 // 反查索引：`维度:规则` → 名单里的原行，跟着 ruleVersion 失效。
 // 记录面板一次渲染最多 100 行、每行调一次 locateRule，而它原本要线性扫描该维度的全部规则行。
-let locIndex: Map<string, { field: RuleListField; line: string }> | null = null;
+type RuleLocation = { field: RuleListField; line: string };
+let locIndex: Map<string, RuleLocation | null> | null = null;
 let locIndexVer = -1;
 
-function buildLocIndex(): Map<string, { field: RuleListField; line: string }> {
-  const idx = new Map<string, { field: RuleListField; line: string }>();
-  for (const dim of Object.keys(REASON_RULE_FIELD)) {
-    const field = REASON_RULE_FIELD[dim];
-    for (const line of ruleLines(CONFIG.block[field])) {
-      const t = line.trim();
-      if (!t) continue;
-      // 先登记原行本身
-      if (!idx.has(dim + ':' + t)) idx.set(dim + ':' + t, { field, line });
-      // 关键词的 title:/up:/part: 前缀在编译时已被剥掉，原因串里是剥后的词，
-      // 回查必须认得带前缀的原行，否则会把用户自己的规则误判成「来自订阅」。
-      const m = !t.startsWith('/') && t.match(/^(?:title|up|part)\s*:\s*(.+)$/i);
-      if (m) {
-        const k = dim + ':' + m[1].trim();
-        if (!idx.has(k)) idx.set(k, { field, line });
-      }
+function buildLocIndex(): Map<string, RuleLocation | null> {
+  const idx = new Map<string, RuleLocation | null>();
+  // 命中原因不含关键词作用域。多个来源共用同一个键时，不能推断要删除哪一行。
+  const sub = collectSubRules();
+  for (const dim of VIDEO_RULE_DIMS) {
+    const field = dim.field as RuleListField;
+    for (const line of activeLines('block.' + field, CONFIG.block[field])) {
+      const key = ruleKeyOf(field, line);
+      if (key) idx.set(key, idx.has(key) ? null : { field, line });
+    }
+    if (!isSubDim(field)) continue;
+    for (const line of sub[field] || []) {
+      const key = ruleKeyOf(field, line);
+      if (key && idx.has(key)) idx.set(key, null);
     }
   }
   return idx;
 }
 
-export function locateRule(reason: string): { field: RuleListField; line: string } | null {
+export function locateRule(reason: string): RuleLocation | null {
   const i = reason.indexOf(':');
   if (i <= 0) return null;
   if (!REASON_RULE_FIELD[reason.slice(0, i)]) return null;
@@ -352,16 +481,35 @@ const FIELD_REASON_DIM: Partial<Record<RuleListField, string>> = {};
 for (const dim of Object.keys(REASON_RULE_FIELD)) FIELD_REASON_DIM[REASON_RULE_FIELD[dim]] = dim;
 
 // 联网维度的规则在「精确过滤」关闭时根本不会被求值——此时它们零命中是配置使然，不是规则写错。
-const API_FIELDS = new Set<RuleListField>(['tags', 'dualTags', 'upBio']);
+const API_FIELDS = new Set<RuleListField>(VIDEO_RULE_DIMS.filter((d) => d.apiNeeds).map((d) => d.field as RuleListField));
+
+export type RuleScope = 'video' | 'comment';
 
 export interface RuleRef {
   key: string; // 命中时记账所用的原因串 `维度:规则`
   dim: string;
-  field: RuleListField;
+  scope: RuleScope; // 规则住在 CONFIG.block 还是 CONFIG.comment
+  field: string; // RuleListField | CommentRuleField
   line: string; // 名单里的原行（可直接交给 removeFromList）
   own: boolean; // true=用户自己的名单；false=来自已启用的订阅
-  active: boolean; // 当前配置下这条规则是否有可能命中（停用、或联网维度未开启，都是 false）
-  disabled: boolean; // 被用户显式停用（区别于「联网维度没开」——两者都不会命中，但成因与说法不同）
+  subUrl?: string; // 订阅来源 URL（own=false 时用于定位 sub 停用路径）
+  active: boolean; // 当前配置下这条规则是否有可能命中（停用、联网维度未开、评论区过滤未开，都是 false）
+  disabled: boolean; // 被用户显式停用（区别于「功能没开」——两者都不会命中，但成因与说法不同）
+}
+
+/** 规则住在哪个存档路径（'block.keywords' / 'comment.uids'）。 */
+export function rulePathOf(ref: Pick<RuleRef, 'scope' | 'field' | 'subUrl'>): string {
+  if (ref.subUrl) return subRulePath(ref.subUrl, ref.field);
+  return (ref.scope === 'comment' ? 'comment.' : 'block.') + ref.field;
+}
+
+/** 规则所在的可变数组（删/恢复时直接操作它，保住数组身份）。 */
+export function ruleListOf(ref: Pick<RuleRef, 'scope' | 'field' | 'subUrl'>): string[] {
+  // 订阅规则不能从 CONFIG.block/comment 里删；返回空数组让误调用变成 no-op，真正的删除入口在订阅面板。
+  if (ref.subUrl) return [];
+  return ref.scope === 'comment'
+    ? CONFIG.comment[ref.field as CommentRuleField]
+    : CONFIG.block[ref.field as RuleListField];
 }
 
 // 规则行 -> 命中时会产生的原因串。**必须**与各 DIM 的产出字节级一致，否则规则体检会把
@@ -388,29 +536,59 @@ export function ruleKeyOf(field: RuleListField, line: string): string | null {
 // 规则体检据此与 CONFIG.ruleStats 求差集：有键无命中 = 可疑的死规则。
 export function enumerateRules(): RuleRef[] {
   const out: RuleRef[] = [];
-  const sub = collectSubRules();
+  const subEntries = collectSubRuleEntries();
   const seen = new Set<string>();
   for (const field of Object.keys(REASON_RULE_FIELD).map((d) => REASON_RULE_FIELD[d])) {
     const dimOn = !API_FIELDS.has(field) || !!CONFIG.apiFilters;
     const path = 'block.' + field;
-    const own = new Set(ruleLines(CONFIG.block[field]));
     // 这里不过滤停用的规则：体检要列出它们，且 pruneRuleStats 拿这份当存活集——
     // 过滤掉的话，停用两天就会清空它的历史命中数。
-    for (const line of ruleLines(CONFIG.block[field]).concat(isSubDim(field) ? ruleLines(sub[field]) : [])) {
+    for (const line of ruleLines(CONFIG.block[field])) {
       const key = ruleKeyOf(field, line);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const disabled = isRuleDisabled(path, line);
+      out.push({ key, dim: FIELD_REASON_DIM[field]!, scope: 'video', field, line, own: true, active: dimOn && !disabled, disabled });
+    }
+    // 订阅规则单独列出（own=false + subUrl），体检也能展示/停用，而不是只存在订阅面板里。
+    for (const entry of subEntries) {
+      if (entry.dim !== field) continue;
+      const key = ruleKeyOf(field, entry.line);
       // 同一条规则可能同时存在于用户名单与订阅里；只留一条，且以「用户自己的」为准（那份能删）。
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      const isOwn = own.has(line);
-      const disabled = isOwn && isRuleDisabled(path, line);
-      out.push({ key, dim: FIELD_REASON_DIM[field]!, field, line, own: isOwn, active: dimOn && !disabled, disabled });
+      const disabled = isRuleDisabled(subRulePath(entry.url, field), entry.line);
+      out.push({
+        key,
+        dim: FIELD_REASON_DIM[field]!,
+        scope: 'video',
+        field,
+        line: entry.line,
+        own: false,
+        subUrl: entry.url,
+        active: dimOn && !disabled,
+        disabled,
+      });
+    }
+  }
+  // 评论规则：没有订阅来源，全部是用户自己的；评论区过滤未开时不算“死规则”，归 inactive。
+  const cmtOn = !!CONFIG.comment.enabled;
+  for (const dim of Object.keys(COMMENT_REASON_FIELD)) {
+    const field = COMMENT_REASON_FIELD[dim];
+    const path = 'comment.' + field;
+    for (const line of ruleLines(CONFIG.comment[field])) {
+      const key = commentRuleKey(field, line);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const disabled = isRuleDisabled(path, line);
+      out.push({ key, dim, scope: 'comment', field, line, own: true, active: cmtOn && !disabled, disabled });
     }
   }
   return out;
 }
 
 export function matchRule(info: CardInfo): string | null {
-  if (isWhitelisted(info)) return null;
+  if ((CONFIG.searchMode === 'off' && isSearchPage()) || isWhitelisted(info)) return null;
   for (const d of SYNC_DIMS) {
     const r = d.match(info);
     if (r) return r;
@@ -429,21 +607,23 @@ export function apiNeeds(): { needTag: boolean; needView: boolean; needCard: boo
     else if (d.needs === 'view') needView = true;
     else if (d.needs === 'card') needCard = true;
   }
-  if (needCard) needView = true; // 取 card 需要 mid，无 uid 时用 view.owner 兜底
+  // 不在这里无条件把 needView 打开：evaluateApi 知道当前卡有没有 UID，
+  // 有 UID 时只取 card；没有 UID 才临时取 view 兜底 mid。否则每个 UP 都会白发一次视频详情请求。
   return { needTag, needView, needCard };
 }
 // 是否有任一联网规则启用（决定要不要发请求）。
 export function apiRulesActive(): boolean {
-  if (!CONFIG.apiFilters) return false;
+  if (!CONFIG.apiFilters || (CONFIG.searchMode === 'off' && isSearchPage())) return false;
   const n = apiNeeds();
   return n.needTag || n.needView || n.needCard;
 }
 
 // 把原始接口数据整理成匹配上下文，供 API_DIMS 的 match 共用。
-function buildApiCtx(info: CardInfo, view: any, tags: string[] | null | undefined, cardData: any): ApiCtx {
-  const ctx: ApiCtx = { tags: tags || [], view: view || {} };
+function buildApiCtx(view: any, tags: string[] | null | undefined, cardData: any): ApiCtx {
+  const ctx: ApiCtx = { tags: tags || [], view: view || {}, card: null };
   if (cardData) {
     const c = cardData.card || cardData;
+    ctx.card = c;
     ctx.sign = c.sign || '';
   }
   return ctx;
@@ -451,8 +631,11 @@ function buildApiCtx(info: CardInfo, view: any, tags: string[] | null | undefine
 
 // 联网维度匹配：view=视频详情, tags=标签数组, cardData=UP卡片。
 export function matchApi(info: CardInfo, view: any, tags: string[] | null | undefined, cardData: any): string | null {
-  if (isWhitelisted(info)) return null; // 与 matchRule 对齐：白名单对联网维度同样优先（防新增调用点遗漏）
-  const ctx = buildApiCtx(info, view, tags, cardData);
+  if (CONFIG.searchMode === 'off' && isSearchPage()) return null;
+  if (isWhitelisted(info, tags || [])) return null;
+  // 首屏卡片可能没有作者字段。详情返回后需复核补全的 UID 和 UP 名。
+  if (view?.owner && isWhitelisted({ uid: String(view.owner.mid ?? ''), up: view.owner.name })) return null;
+  const ctx = buildApiCtx(view, tags, cardData);
   for (const d of API_DIMS) {
     if (d.source === 'tag' && !(tags && tags.length)) continue;
     if (d.source === 'view' && !view) continue;

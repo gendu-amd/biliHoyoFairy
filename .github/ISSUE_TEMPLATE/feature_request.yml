@@ -1,0 +1,16 @@
+name: 功能建议
+description: 描述想解决的过滤或使用问题
+title: "[建议] "
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 希望解决什么问题？
+      description: 请描述页面、当前操作和理想结果。使用虚构示例，不要提交私人名单、订阅地址或账号资料。
+    validations:
+      required: true
+  - type: textarea
+    id: exceptions
+    attributes:
+      label: 有哪些内容希望保留？
+      description: 如果涉及过滤，请说明容易误判的情况。涉及账号时，请说明是否仅希望本地生效。

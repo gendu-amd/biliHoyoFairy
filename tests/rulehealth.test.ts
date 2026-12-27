@@ -2,7 +2,7 @@
 // 这里最要命的不是算错次数，而是**冤枉**——把一条天天在拦的规则报成「从未命中」，
 // 用户照着删了，保护就没了。所以核心用例锁的是「枚举出来的键」与「命中时记账的键」字节一致。
 import { beforeEach, describe, expect, it } from 'vitest';
-import { CONFIG, DEFAULT_CONFIG, setRuleDisabled } from '../src/config';
+import { CONFIG, DEFAULT_CONFIG, setRuleDisabled, subRulePath } from '../src/config';
 import { matchRule, matchApi, rebuildRules, enumerateRules, ruleKeyOf } from '../src/match/engine';
 import { recordBlock } from '../src/stats';
 import { ruleHealth, pruneRuleStats, OBSERVE_DAYS } from '../src/rulehealth';
@@ -129,13 +129,20 @@ describe('ruleHealth', () => {
     expect(h.inactive.map((r) => r.line)).toEqual(['鬼畜']);
   });
 
-  it('订阅规则即便零命中也不列入死规则（用户删不掉）', () => {
+  it('订阅规则零命中也会列入死规则，并可单独停用', () => {
     const url = 'https://example.com/rh2.json';
     saveSubStore({ [url]: { ok: true, rules: { keywords: ['订阅死词'] } } } as any);
     (CONFIG.subscriptions as any).push({ url, name: 's', enabled: true });
     rebuildRules();
     observed();
-    expect(ruleHealth().dead).toHaveLength(0);
+    const ref = ruleHealth().dead.find((r) => r.key === '关键词:订阅死词');
+    expect(ref).toBeTruthy();
+    expect(ref!.subUrl).toBe(url);
+    expect(ref!.own).toBe(false);
+
+    setRuleDisabled(subRulePath(url, 'keywords'), '订阅死词', true);
+    rebuildRules();
+    expect(ruleHealth().disabled.map((r) => r.key)).toContain('关键词:订阅死词');
   });
 
   it('hot 按命中数降序', () => {
@@ -216,5 +223,42 @@ describe('规则停用', () => {
     expect(CONFIG.disabled['block.keywords']).toEqual(['原神']);
     setRuleDisabled('block.keywords', '原神', false);
     expect(CONFIG.disabled['block.keywords']).toBeUndefined();
+  });
+});
+
+describe('评论规则也进入规则体检（不再被当成不存在而清掉）', () => {
+  it('评论规则可枚举、可停用、命中计数会被保留', () => {
+    CONFIG.comment.enabled = true;
+    CONFIG.comment.keywords = ['加群'];
+    rebuildRules();
+    const ref = enumerateRules().find((r) => r.key === '评论关键词:加群');
+    expect(ref).toBeTruthy();
+    expect(ref!.scope).toBe('comment');
+    expect(ref!.field).toBe('keywords');
+
+    recordBlock('评论关键词:加群', { up: '路人', uid: '42' }, 'CMT');
+    observed();
+    const h = ruleHealth();
+    expect(h.hot.some((x) => x.key === '评论关键词:加群')).toBe(true);
+    expect(h.dead.map((r) => r.key)).not.toContain('评论关键词:加群');
+
+    pruneRuleStats();
+    expect(CONFIG.ruleStats['评论关键词:加群']).toBe(1);
+
+    setRuleDisabled('comment.keywords', '加群', true);
+    rebuildRules();
+    const disabledRef = enumerateRules().find((r) => r.key === '评论关键词:加群')!;
+    expect(disabledRef.disabled).toBe(true);
+    expect(disabledRef.active).toBe(false);
+  });
+
+  it('评论区过滤关闭时评论规则归 inactive，不误报为死规则', () => {
+    CONFIG.comment.enabled = false;
+    CONFIG.comment.keywords = ['加群'];
+    rebuildRules();
+    observed();
+    const h = ruleHealth();
+    expect(h.dead.map((r) => r.key)).not.toContain('评论关键词:加群');
+    expect(h.inactive.map((r) => r.key)).toContain('评论关键词:加群');
   });
 });

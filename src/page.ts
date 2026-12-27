@@ -3,18 +3,35 @@
 import { CELL_CONTAINERS, UNSAFE_HIDE_CONTAINERS, VIDEO_CARD_SELECTORS } from './selectors';
 import { PROCESSED } from './constants';
 
-const IS_SEARCH = location.host === 'search.bilibili.com';
-const IS_DYNAMIC = location.host === 't.bilibili.com';
+export const PAGE_TYPES = ['首页', '热门', '排行榜', '搜索页', '播放页', '动态', '其他'] as const;
+export type PageType = (typeof PAGE_TYPES)[number];
 
-export function pageType(): string {
-  const h = location.href;
-  if (IS_DYNAMIC) return '动态';
-  if (h.includes('/v/popular/rank') || h.includes('/ranking')) return '排行榜';
-  if (h.includes('/v/popular')) return '热门';
-  if (IS_SEARCH) return '搜索页';
-  if (/^https:\/\/www\.bilibili\.com\/?($|\?|#)/.test(h)) return '首页';
-  if (h.includes('/video/')) return '播放页';
+// 只检查站点和完整路径段。分享链接、回跳地址和搜索词都可能包含其他页面的路径。
+export function classifyPage(url: URL): PageType {
+  const { hostname, pathname } = url;
+  if (hostname === 'search.bilibili.com') return '搜索页';
+  if (hostname === 't.bilibili.com') return '动态';
+  if (hostname !== 'www.bilibili.com') return '其他';
+  if (/^\/(?:index\.html?\/?)?$/i.test(pathname)) {
+    // BewlyCat 在首页内切换搜索结果。单独的 keyword 参数不代表正在搜索。
+    return url.searchParams.get('page') === 'SearchResults' ? '搜索页' : '首页';
+  }
+  if (/^\/(?:v\/popular\/rank(?:ing)?|ranking(?:\.html)?)(?:\/|$)/i.test(pathname)) return '排行榜';
+  if (/^\/v\/popular(?:\/|$)/i.test(pathname)) return '热门';
+  if (/^\/video\/[^/]+/i.test(pathname)) return '播放页';
   return '其他';
+}
+
+// 每次路由变化只解析一次，匹配大量卡片时复用结果。
+let lastHref: string | undefined;
+let currentPage: PageType = '其他';
+export function pageType(): PageType {
+  const href = location.href;
+  if (href !== lastHref) {
+    currentPage = classifyPage(new URL(href));
+    lastHref = href;
+  }
+  return currentPage;
 }
 
 // 「内层视频卡」选择器（兼容首页 / 热门 / 排行榜 / 搜索 / 播放页）。
@@ -34,7 +51,8 @@ export function cellOf(el: Element): Element {
     const fc = el.closest(sel);
     if (fc) return fc;
   }
-  if (IS_SEARCH && el.parentElement && el.parentElement !== document.body) return el.parentElement;
+  // 仅原生搜索结果使用父容器兜底，首页的第三方网格仍按 CELL_CONTAINERS 定位。
+  if (location.hostname === 'search.bilibili.com' && el.parentElement && el.parentElement !== document.body) return el.parentElement;
   return el;
 }
 // 护栏：隐藏时别误删大容器/含多卡的元素（会连带删掉加载哨兵）。

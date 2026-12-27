@@ -1,6 +1,6 @@
 import { T2S_PAIRS } from './t2s';
 // 匹配核心：文本归一 + 规则行编译 + 作用域关键词 + 输入拆分。纯逻辑，无 DOM / 无网络依赖（L0 叶子）。
-// 唯一的运行时配置依赖（fuzzyMatch 开关）通过 configureFuzzy 注入，便于单测与解耦。
+// 匹配开关通过 configureFuzzy 和 configureTradNorm 注入。
 
 export const lc = (s: unknown): string => (s || '').toString().trim().toLowerCase();
 
@@ -159,14 +159,17 @@ export function compileLines(lines: readonly string[] | null | undefined): Match
   return { plain, regexes, empty: !plain && !regexes.length, plainSrc, plainNorm, regexSrc };
 }
 
+// 正则保留原样。命中判定和规则回查共用同一份文本归一逻辑。
+function regexText(text: unknown): string {
+  const clean = stripInvisible(text);
+  return getTrad() ? toSimplified(clean) : clean;
+}
+
 export function textHit(text: unknown, matcher: Matcher | null | undefined): boolean {
   if (!text || !matcher) return false;
   if (matcher.plain && matcher.plain.test(normMatch(text))) return true;
   if (matcher.regexes.length) {
-    // 正则按其原样匹配，仅去隐形字符防零宽绕过；开了简繁归一则文本侧也归一
-    // （规则里的正则由用户自己写，写简体即可两边都命中）。
-    let t = stripInvisible(text);
-    if (getTrad()) t = toSimplified(t);
+    const t = regexText(text);
     for (const r of matcher.regexes) if (r.test(t)) return true;
   }
   return false;
@@ -176,16 +179,16 @@ export function textHit(text: unknown, matcher: Matcher | null | undefined): boo
 // 与 textHit 的判定顺序保持一致（先普通词后正则），否则解释出来的规则可能不是真正生效的那条。
 // plainNorm 是归一后的词、text 也走同一套归一，故 includes 与合并正则的判定完全等价
 // （plainParts 是它 escapeRe 后的字面量，正则里没有元字符参与）。
-export function whichHit(text: unknown, matcher: Matcher | null | undefined): string | null {
+export function whichHit(text: unknown, matcher: Matcher | null | undefined, exempt?: Set<string>): string | null {
   if (!text || !matcher) return null;
   if (matcher.plain) {
     const t = normMatch(text);
     for (let i = 0; i < matcher.plainNorm.length; i++) {
-      if (t.includes(matcher.plainNorm[i])) return matcher.plainSrc[i];
+      if (!exempt?.has(matcher.plainNorm[i]) && t.includes(matcher.plainNorm[i])) return matcher.plainSrc[i];
     }
   }
   if (matcher.regexes.length) {
-    const t = stripInvisible(text);
+    const t = regexText(text);
     for (let i = 0; i < matcher.regexes.length; i++) {
       if (matcher.regexes[i].test(t)) return matcher.regexSrc[i];
     }

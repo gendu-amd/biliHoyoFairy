@@ -1,5 +1,6 @@
 // 角标与轻提示（UI 基元）。被 api / blacklist / dom / 面板等广泛使用，故置于低层。
 // 角标点击需打开面板 → 经 ui/hooks 的 openPanel 注入，避免直接依赖面板模块。
+import { glyph } from './icons';
 import { CONFIG } from '../config';
 import { healthDegraded } from '../health';
 import { sessionBlocked } from '../stats';
@@ -8,10 +9,10 @@ import { openPanel } from './hooks';
 export function updateBadge(): void {
   let b = document.getElementById('bfb-badge');
   if (!b) {
-    b = document.createElement('div');
+    b = document.createElement('button');
     b.id = 'bfb-badge';
     b.title = '点击打开设置';
-    b.onclick = openPanel;
+    b.onclick = () => openPanel();
     document.body.appendChild(b);
   }
   b.classList.toggle('off', !CONFIG.enabled);
@@ -19,8 +20,22 @@ export function updateBadge(): void {
   // 平时粉的东西今天黄了，足以让人点开看一眼，这正是「静默失效」最缺的那一环。
   const degraded = CONFIG.enabled && healthDegraded();
   b.classList.toggle('warn', degraded);
-  b.title = degraded ? '⚠ 拦截可能已失效，点开看「工具 → 🩺 运行自检」' : '点击打开设置';
-  b.textContent = CONFIG.enabled ? `${degraded ? '⚠' : '🛡'} 已拦截 ${sessionBlocked}（共${CONFIG.blockedCount}）` : '🛡 已暂停';
+  const label = !CONFIG.enabled ? '已暂停' : degraded ? '请检查过滤状态' : CONFIG.reviewMode ? '审查中' : '过滤中';
+  const count = '本次加载命中 ' + sessionBlocked + ' 次 · 累计 ' + CONFIG.blockedCount + ' 次';
+  b.title = label + ' · ' + count + ' · 打开设置';
+  b.setAttribute('aria-label', b.title);
+  b.classList.toggle('compact',CONFIG.badgeCompact);
+  const icon = !CONFIG.enabled ? 'pause' : degraded ? 'warning' : 'shield';
+  if (b.dataset.icon !== icon) {
+    b.dataset.icon = icon;
+    b.innerHTML = glyph(icon);
+    b.appendChild(document.createTextNode(''));
+  }
+  b.lastChild!.nodeValue = CONFIG.badgeCompact ? String(sessionBlocked) : !CONFIG.enabled ? label : '命中 ' + sessionBlocked + ' · 共 ' + CONFIG.blockedCount;
+  const status = document.getElementById('bfb-total');
+  if (status && status.textContent !== count) status.textContent = count;
+  const state = document.getElementById('bfb-state');
+  if (state && state.textContent !== label) state.textContent = label;
 }
 
 function toastContainer(): HTMLElement {
@@ -28,15 +43,16 @@ function toastContainer(): HTMLElement {
   if (!c) {
     c = document.createElement('div');
     c.id = 'bfb-toasts';
+    c.setAttribute('aria-live','polite');
     document.body.appendChild(c);
   }
   return c;
 }
 
 // 停留时长。带按钮的要长一些（用户得先读完再决定点不点），但也就长一点——
-// 撤销这种提示 6 秒足够，再久就只是挡着页面。
+// 撤销这种提示 8 秒足够，再久就只是挡着页面。
 const PLAIN_MS = 4000;
-const ACTION_MS = 6000;
+const ACTION_MS = 8000;
 
 // 点页面别处也关掉。听 mousedown 而不是 click：提示多半是在某次 click 的处理函数里创建的，
 // 听 click 会被同一次交互立刻打中（mousedown 那时提示还不存在，天然错开）。

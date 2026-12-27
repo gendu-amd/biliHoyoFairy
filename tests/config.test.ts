@@ -53,6 +53,13 @@ describe('loadConfig：存档损坏时先抢救再回落', () => {
     expect(gmStore[STORE_BACKUP_KEY]).toBe('{"block":{"keywords":["原神"');
   });
 
+  it.each(['[]', '{"block":null}', '{"comment":{"uids":"123"}}', '{"subscriptions":[null]}'])('字段结构损坏也保留原文 %s', (text) => {
+    gmStore[STORE_KEY] = text;
+    expect(loadConfig().block.keywords).toEqual([]);
+    expect(configRescue.corrupted).toBe(true);
+    expect(gmStore[STORE_BACKUP_KEY]).toBe(text);
+  });
+
   it('存档正常时不备份、不置位', () => {
     gmStore[STORE_KEY] = JSON.stringify({ block: { keywords: ['原神'] } });
     expect(loadConfig().block.keywords).toEqual(['原神']);
@@ -117,6 +124,11 @@ describe('deepMerge', () => {
 });
 
 describe('mergeImport', () => {
+  it('合并超过容量时终止，不能静默截断，重复项不占额度', () => {
+    const draft = { uids: Array.from({ length: 50000 }, (_, i) => String(i + 1)) };
+    mergeImport(draft, { uids: ['1'] });
+    expect(() => mergeImport(draft, { uids: ['50001'] })).toThrow(/50000/);
+  });
   it('数组取并集去重，不丢已有', () => {
     const base: any = { block: { uids: ['1', '2'] } };
     mergeImport(base, { block: { uids: ['2', '3'] } });
@@ -242,7 +254,7 @@ describe('migrateConfig：存档结构版本', () => {
   });
 });
 
-// —— 存盘的三方合并（P0 回归）——
+// —— 存盘的三方合并——
 //
 // 这里锁的是「规则会莫名其妙消失」这条最贵的 bug。旧实现把内存里整份 CONFIG 覆盖写回，
 // 而本标签页手里那份随时可能过期——别的标签页刚加的规则不在里面，写回去就没了。
@@ -262,6 +274,23 @@ describe('saveConfig：写时三方合并，不整份覆盖', () => {
     gmStore[STORE_KEY] = JSON.stringify(c);
   }
   const stored = () => JSON.parse(gmStore[STORE_KEY]);
+
+  it('本地插回规则时保留顺序，其他名单仍采纳远端变化', () => {
+    startFrom({ block: { ...DEFAULT_CONFIG.block, uids: ['1', '3'] } });
+    otherTabWrites(c => c.block.keywords.push('远端新增'));
+    CONFIG.block.uids.splice(1, 0, '2');
+    saveConfig();
+    expect(stored().block.uids).toEqual(['1', '2', '3']);
+    expect(CONFIG.block.keywords).toEqual(['远端新增']);
+  });
+
+  it('插回规则遇到同名单并发增删时保留两边的修改', () => {
+    startFrom({ block: { ...DEFAULT_CONFIG.block, uids: ['1', '3'] } });
+    otherTabWrites(c => { c.block.uids = ['1', '4']; });
+    CONFIG.block.uids.splice(1, 0, '2');
+    saveConfig();
+    expect(stored().block.uids).toEqual(['1', '4', '2']);
+  });
 
   it('两个标签页各加各的规则，两边都留得住', () => {
     startFrom();
@@ -453,6 +482,36 @@ describe('自动备份：事故之后还有得救', () => {
     expect(loadBackups().some((b) => b.reason === 'restore')).toBe(true);
   });
 
+  it('同一毫秒内连续备份，淘汰旧项后仍可分别读取最近五份', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      for (let i = 0; i < 6; i++) {
+        CONFIG.block.keywords.push(String(i));
+        saveConfig();
+        CONFIG.block.keywords.length = 0;
+        saveConfig();
+      }
+      const list = loadBackups();
+      expect(new Set(list.map(b => b.ts)).size).toBe(5);
+      expect(list.map(b => JSON.parse(loadBackupRaw(b)!).block.keywords)).toEqual([['5'], ['4'], ['3'], ['2'], ['1']]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('恢复配置保留待写入的命中，并且不重复累加其他标签页的计数', () => {
+    saveConfig();
+    const backup = { ts: 1, version: '0.0.8', reason: 'upgrade', rules: 0 };
+    gmStore['bfb_backups_v1:1'] = gmStore[STORE_KEY];
+    CONFIG.blockedCount++;
+    CONFIG.ruleStats['关键词:摄影'] = 1;
+    gmStore[STATS_KEY] = JSON.stringify({ blockedCount: 6, ruleStats: { '关键词:摄影': 2 } });
+    expect(restoreBackup(backup)).toBe(true);
+    saveStats();
+    expect(loadConfig().blockedCount).toBe(7);
+    expect(loadConfig().ruleStats['关键词:摄影']).toBe(3);
+  });
+
   it('备份内容损坏或已被清理时恢复失败但不抛错', () => {
     gmStore['bfb_backups_v1:1'] = '{oops';
     expect(restoreBackup({ ts: 1, version: 'x', reason: 'upgrade', rules: 0 } as any)).toBe(false);
@@ -505,6 +564,13 @@ describe('exportSubscription：把自己的黑名单导成订阅名单', () => {
     expect(out.rules.uids).toEqual(['123']);
     expect(out.rules.minViews).toBeUndefined();
     expect(JSON.stringify(out)).not.toContain('999');
+  });
+
+  it('订阅不带停用条目，不更改本地规则', () => {
+    CONFIG.block.keywords.push('正常', '私有');
+    CONFIG.disabled['block.keywords'] = ['私有'];
+    expect(JSON.parse(exportSubscription('分享')).rules).toEqual({ keywords: ['正常'] });
+    expect(CONFIG.block.keywords).toEqual(['正常', '私有']);
   });
 
   it('空维度不写进去（订阅方按维度合并，空数组只是噪音）', () => {

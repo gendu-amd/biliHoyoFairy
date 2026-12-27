@@ -3,7 +3,8 @@
 // 读取指定 Cookie（用于拿 bili_jct CSRF token）。
 export function getCookie(name: string): string {
   const m = document.cookie.match(new RegExp('(^|;\\s*)' + name + '=([^;]*)'));
-  return m ? decodeURIComponent(m[2]) : '';
+  if (!m) return '';
+  try { return decodeURIComponent(m[2]); } catch { return ''; }
 }
 
 // 时长字符串 "mm:ss" / "hh:mm:ss" → 秒；无法解析返回 null。

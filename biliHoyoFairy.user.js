@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         B站(bilibili)推荐流净化·屏蔽拉黑去广告 — biliHoyoFairy 抗击黑潮
-// @name:zh-CN   B站(bilibili)推荐流净化·屏蔽拉黑去广告 — biliHoyoFairy 抗击黑潮
-// @name:en      biliHoyoFairy — bilibili Feed Cleaner, Blocker & Account Blacklist
+// @name:zh-CN   biliHoyoFairy — B 站内容过滤
+// @name:en      biliHoyoFairy — Bilibili Content Filter
 // @namespace    https://github.com/gendu-amd/biliHoyoFairy
-// @version      0.0.8
-// @description  B站(bilibili/哔哩哔哩)推荐流净化与屏蔽脚本：屏蔽黑流量、引战视频、商业广告与不想看的 UP 主。支持按 标签/UP主/UID/关键词(可正则)/分区/时长/播放量/BV 精准过滤；覆盖首页/热门/排行榜/搜索/播放页/动态/评论区；白名单优先防误伤；右键一键屏蔽/拉黑(同步账号黑名单)；内置预置关键词库与规则订阅。
-// @description:en  Clean up & block the bilibili recommendation feed: hide clickbait, flame-bait, ads and unwanted UP owners. Filter by tag/UP/UID/keyword(regex)/category/duration/views/BV across home, popular, ranking, search, video, dynamic pages and comments; whitelist priority; one-click block synced to the account blacklist; preset keyword library and rule subscriptions.
+// @version      0.1.0
+// @description  按关键词或 UP 主过滤 B 站视频，隐藏不想看的评论和推广卡片。支持白名单和规则订阅，本地屏蔽不影响 B 站账号。
+// @description:en  Filter Bilibili videos by keyword or creator, hide comments and promotions, and subscribe to rules. Local filters leave your account unchanged.
 // @author       gendu-amd
+// @homepageURL  https://github.com/gendu-amd/biliHoyoFairy
+// @supportURL   https://github.com/gendu-amd/biliHoyoFairy/issues
 // @match        https://www.bilibili.com/*
 // @match        https://search.bilibili.com/*
 // @match        https://t.bilibili.com/*
@@ -25,13 +27,44 @@
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @run-at       document-start
+// @noframes
 // @license      MIT
 // ==/UserScript==
 
 "use strict";
 (() => {
+  // src/ui/reason.ts
+  var labels = new Map(
+    Object.entries({
+      UP主: "UP 主",
+      BV: "BV 号",
+      UP简介: "UP 主简介",
+      双标签: "组合标签",
+      评论用户: "评论者用户名",
+      评论UID: "评论者 UID",
+      评论昵称词: "用户名关键词",
+      AI机器人: "AI 机器人",
+      召唤AI: "提及 AI 机器人",
+      "纯@评论": "仅含 @ 提及",
+      新拉黑: "已拉黑",
+      原已拉黑: "已在账号黑名单",
+      账号结果未知: "拉黑结果未知"
+    })
+  );
+  function displayReason(reason) {
+    const i = reason.indexOf(":");
+    if (i >= 0) {
+      const key = reason.slice(0, i);
+      return (labels.get(key) || key) + " · " + reason.slice(i + 1);
+    }
+    return labels.get(reason) || reason.replace(/^营销号\(赞率<([\d.]+%)\)$/, "点赞率低于 $1").replace(/^UP画像\((.*)\)$/, "作者条件 · $1").replace(/^评论赞</, "评论点赞数低于 ").replace(/^评论回复>/, "回复数超过 ");
+  }
+
+  // src/meta.js
+  var version = "0.1.0";
+
   // src/constants.ts
-  var VERSION = typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version || "0.0.1";
+  var VERSION = typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version || version;
   var STORE_KEY = "bfb_config_v2";
   var STORE_BACKUP_KEY = "bfb_config_corrupt_backup";
   var STATS_KEY = "bfb_stats_v1";
@@ -40,6 +73,7 @@
   var SHRINK_ALERT_MIN = 5;
   var SCHEMA_VERSION = 1;
   var SUB_STORE_KEY = "bfb_subs_v1";
+  var REPO_URL = "https://github.com/gendu-amd/biliHoyoFairy";
   var BLACKLIST_MANAGE_URL = "https://account.bilibili.com/account/blacklist";
   var ATTR_API = "data-bfb-api";
   var ATTR_BLOCKED = "data-bfb-blocked";
@@ -76,6 +110,7 @@
   var COMMENT_AD_RE = /(bili2233\.cn|b23\.tv)\/(mall-|cm-)|领券|gaoneng\.bilibili\.com/i;
   var UNSAFE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
   var BLOCKED_LOG_MAX = 300;
+  var BLOCKED_TARGET_MAX = 1e3;
   var SAVE_DEBOUNCE_MS = 1200;
   var SYNC_COALESCE_MS = 300;
   var STARTUP_SUMMARY_MS = 3500;
@@ -114,8 +149,10 @@
     // 首页「直播推荐」单卡的带宽高占位外层，只隐内层会留黑框
     "div.bili-feed-card",
     // 兜底：无外层 .feed-card 的场景（旧版式/其它信息流）
+    "div.video-card-slot",
+    // BewlyCat 新版外层网格项，优先于内层容器
     "div.video-card-container"
-    // BewlyCat 的网格项（内层才是 .video-card）；不登记会留空洞
+    // 旧版回退
   ];
   var UNSAFE_HIDE_CONTAINERS = ".container, .feed2, .bili-feed4, #i_cecream, #app, .bili-header";
   var SWIPE_BANNER = ".recommended-swipe";
@@ -163,6 +200,7 @@
   var CARD_MID_ATTRS = ["data-mid", "data-up-mid", "data-user-id"];
   var LIVE_CARD_SELECTOR = '.bili-live-card, [class*="live-card"]';
   var AD_CARD_SELECTOR = '.bili-video-card__info--ad,a[href*="cm.bilibili.com"],a[href*="//mall.bilibili.com"],a[href*="specialRecommendByOp"]';
+  var FLOOR_BADGE_CARD_SELECTOR = ".floor-single-card:has(.badge)";
   var HOTSEARCH_SELECTORS = [
     ".trending",
     ".search-panel .trending-list",
@@ -171,6 +209,23 @@
     '.center-search-container [class*="trending"]',
     '.search-panel [class*="trending"]',
     '.history-panel [class*="trending"]'
+  ];
+  var COMMENT_HEADER_SELECTORS = [
+    "#user-name",
+    '[class*="user-name"]',
+    '[class*="userinfo"]',
+    '[class*="user-info"]',
+    "#pubdate",
+    "bili-avatar",
+    '[class*="avatar"]'
+  ];
+  var COMMENT_BODY_SELECTORS = [
+    "#comment-content",
+    '[class*="reply-content"]',
+    '[class*="comment-content"]',
+    '[class*="sub-reply"]',
+    "bili-rich-text",
+    '[class*="rich-text"]'
   ];
   var COMMENT_TAGS = {
     "BILI-COMMENT-THREAD-RENDERER": false,
@@ -181,33 +236,45 @@
   }
 
   // src/page.ts
-  var IS_SEARCH = location.host === "search.bilibili.com";
-  var IS_DYNAMIC = location.host === "t.bilibili.com";
-  function pageType() {
-    const h = location.href;
-    if (IS_DYNAMIC) return "动态";
-    if (h.includes("/v/popular/rank") || h.includes("/ranking")) return "排行榜";
-    if (h.includes("/v/popular")) return "热门";
-    if (IS_SEARCH) return "搜索页";
-    if (/^https:\/\/www\.bilibili\.com\/?($|\?|#)/.test(h)) return "首页";
-    if (h.includes("/video/")) return "播放页";
+  var PAGE_TYPES = ["首页", "热门", "排行榜", "搜索页", "播放页", "动态", "其他"];
+  function classifyPage(url) {
+    const { hostname, pathname } = url;
+    if (hostname === "search.bilibili.com") return "搜索页";
+    if (hostname === "t.bilibili.com") return "动态";
+    if (hostname !== "www.bilibili.com") return "其他";
+    if (/^\/(?:index\.html?\/?)?$/i.test(pathname)) {
+      return url.searchParams.get("page") === "SearchResults" ? "搜索页" : "首页";
+    }
+    if (/^\/(?:v\/popular\/rank(?:ing)?|ranking(?:\.html)?)(?:\/|$)/i.test(pathname)) return "排行榜";
+    if (/^\/v\/popular(?:\/|$)/i.test(pathname)) return "热门";
+    if (/^\/video\/[^/]+/i.test(pathname)) return "播放页";
     return "其他";
+  }
+  var lastHref;
+  var currentPage = "其他";
+  function pageType() {
+    const href = location.href;
+    if (href !== lastHref) {
+      currentPage = classifyPage(new URL(href));
+      lastHref = href;
+    }
+    return currentPage;
   }
   var VIDEO_CARD_SELECTOR = VIDEO_CARD_SELECTORS.join(",");
   var UNPROCESSED_CARD_SELECTOR = VIDEO_CARD_SELECTORS.map((s) => s + `:not([${PROCESSED}])`).join(",");
-  function cellOf(el) {
+  function cellOf(el2) {
     for (const sel of CELL_CONTAINERS) {
-      const fc = el.closest(sel);
+      const fc = el2.closest(sel);
       if (fc) return fc;
     }
-    if (IS_SEARCH && el.parentElement && el.parentElement !== document.body) return el.parentElement;
-    return el;
+    if (location.hostname === "search.bilibili.com" && el2.parentElement && el2.parentElement !== document.body) return el2.parentElement;
+    return el2;
   }
-  function isUnsafeHideTarget(el) {
-    if (!el || el === document.body || el === document.documentElement) return true;
-    if (el.matches && el.matches(UNSAFE_HIDE_CONTAINERS)) return true;
+  function isUnsafeHideTarget(el2) {
+    if (!el2 || el2 === document.body || el2 === document.documentElement) return true;
+    if (el2.matches && el2.matches(UNSAFE_HIDE_CONTAINERS)) return true;
     try {
-      if (el.querySelectorAll(VIDEO_CARD_SELECTOR).length > 1) return true;
+      if (el2.querySelectorAll(VIDEO_CARD_SELECTOR).length > 1) return true;
     } catch (e) {
     }
     return false;
@@ -220,7 +287,7 @@
     apiSeen: 0,
     // 见到的 B 站数据接口请求数（含未被 hook 的）
     feedLike: 0,
-    // 其中「形似推荐流」的请求数（判断该不该报警的前提）
+    // 其中「疑似推荐」的请求数（判断该不该报警的前提）
     feedMatched: 0,
     // 命中 FEED_HOOKS 的响应数
     feedParsed: 0,
@@ -232,6 +299,18 @@
     // 那些规则在信息流上就是死的，而这种失效完全无声——正是要靠计数器才看得出来。
     cardsSeen: 0,
     // DOM 兜底层识别到的视频卡数
+    commentRoots: 0,
+    // 当前收集到的评论 shadow root 数（评论选择器是否还认得出组件的旁证）
+    commentHostSeen: false,
+    // 页面上是否看到了 <bili-comments>（组件在但 shadow root 抓不到 = 钩子/标签可能变了）
+    styleHideApplied: 0,
+    // 当前生效的「整段样式隐藏」条数（热搜/角标卡等）
+    styleHideMatched: 0,
+    // 这些选择器在当前页实际命中的元素数（0 可能只是本页没有该元素）
+    blacklistRequests: 0,
+    // 账号黑名单写入/撤销请求数
+    blacklistFailed: 0,
+    // 其中未成功（网络错误/非 0/非 22120）的请求数
     signedSkipped: 0,
     // 因携带 WBI 签名(w_rid)而放弃改写的请求数（见 net.ts SIGNED_RE）
     noteRequest(url) {
@@ -248,7 +327,7 @@
     if (!ready) return false;
     if (health.feedLike > 0 && health.feedMatched === 0) return true;
     if (health.feedMatched > 0 && health.feedParsed === 0) return true;
-    return pageType() !== "其他" && health.cardsSeen === 0;
+    return false;
   }
   var timings = /* @__PURE__ */ new Map();
   var timingOn = false;
@@ -276,33 +355,39 @@
   function healthReport() {
     const w = [];
     if (health.feedLike > 0 && health.feedMatched === 0) {
-      w.push(`本页发出了 ${health.feedLike} 个形似推荐流的接口请求，却没有一个命中拦截规则表：接口路径可能已变更，拦截层当前未生效。请更新脚本或提 Issue。`);
+      w.push("未识别推荐请求，接口路径可能已变更。请加载更多视频后刷新状态。");
     } else if (health.feedMatched > 0 && health.feedParsed === 0) {
-      w.push("已捕获到推荐接口响应，但取不出其中的视频列表：接口返回结构可能已变更，拦截层当前未生效。请更新脚本或提 Issue。");
+      w.push("无法读取推荐列表，接口返回结构可能已变更。请刷新页面后重试。");
     }
     if (health.signedSkipped > 0) {
-      w.push(
-        `有 ${health.signedSkipped} 个请求因携带 WBI 签名（w_rid）而放弃改写：签名覆盖全部查询参数，改动会被 B 站判为 -403 校验失败。目前唯一会改写请求的功能是「进阶 → 增大首页推荐每批加载数量」，它在这些已签名的接口上不会生效（不影响屏蔽本身），可以关掉。`
-      );
-    }
-    if (pageType() !== "其他" && health.cardsSeen === 0) {
-      w.push("未识别到任何视频卡：卡片选择器可能已失效，DOM 兜底层当前未生效。请更新脚本或提 Issue。");
+      w.push("部分请求带有签名，无法调整首页加载数量。其他过滤规则仍可使用。");
     }
     return w;
   }
+  function filterStatus(enabled, needsLikes) {
+    if (!enabled) return { title: "已暂停", tips: ["在「基础」中开启过滤后，再刷新运行状态。"] };
+    const tips = healthReport();
+    const likes = likesDataWarning(needsLikes);
+    if (likes) tips.push(likes);
+    if (tips.length) return { title: "部分功能受限", tips };
+    if (!health.cardsSeen && !health.feedItems && !health.commentRoots && !health.styleHideMatched)
+      return { title: "暂无数据", tips: ["请加载视频或评论后刷新运行状态。"] };
+    return { title: "未发现异常", tips: [] };
+  }
   function likesDataWarning(hasLikeRule) {
     if (!hasLikeRule || health.feedItems === 0 || health.feedLikes > 0) return null;
-    return `已判定 ${health.feedItems} 条信息流数据，但**没有一条带点赞数**——B 站这些接口这次没返回该字段，所以「点赞数」与「营销号识别」在信息流上不会生效。要让它们真正生效，请打开「进阶 → 精确过滤」（会按需读取视频详情补齐点赞数）。`;
+    return "当前列表未提供点赞数。可在「进阶」开启联网过滤，按需查询点赞数。";
   }
   function healthNotes() {
-    const n = [];
-    if (health.feedMatched === 0 && health.feedLike === 0) {
-      n.push("本页尚未发生推荐流接口请求，拦截层暂无用武之地——B 站首屏是服务端直出的，滚动或点「换一换」加载更多后再看这里。当前屏蔽由 DOM 兜底层完成。");
-    }
-    return n;
+    const notes = [];
+    if (!health.feedMatched && !health.feedLike) notes.push("尚未收到推荐请求，可滚动加载更多视频后再查看。");
+    if (pageType() !== "其他" && !health.cardsSeen && health.feedParsed)
+      notes.push("尚未识别到页面视频卡片。若页面已有视频，请刷新后重试。");
+    if (health.commentHostSeen && !health.commentRoots) notes.push("评论区尚未就绪，请在评论加载后再查看。");
+    return notes;
   }
   function healthSummary() {
-    return `页面 ${pageType()} · 接口请求 ${health.apiSeen}（形似推荐流 ${health.feedLike}）· 命中推荐接口 ${health.feedMatched} · 解析出列表 ${health.feedParsed}（${health.feedItems} 项）· 识别卡片 ${health.cardsSeen} · 其中带点赞数 ${health.feedLikes}` + (health.signedSkipped ? ` · 因 WBI 签名放弃改写 ${health.signedSkipped}` : "");
+    return `页面 ${pageType()} · 接口请求 ${health.apiSeen}（疑似推荐 ${health.feedLike}）· 命中推荐接口 ${health.feedMatched} · 解析出列表 ${health.feedParsed}（${health.feedItems} 项）· 识别卡片 ${health.cardsSeen} · 其中带点赞数 ${health.feedLikes}` + (health.commentRoots ? ` · 评论树 ${health.commentRoots}` : "") + (health.blacklistRequests ? ` · 黑名单请求 ${health.blacklistRequests}（失败 ${health.blacklistFailed}）` : "") + (health.styleHideApplied ? ` · 样式隐藏 ${health.styleHideApplied} 条（当前页命中 ${health.styleHideMatched}）` : "") + (health.signedSkipped ? ` · 已跳过签名请求 ${health.signedSkipped}` : "");
   }
 
   // src/subscriptions/parse.ts
@@ -311,9 +396,6 @@
   var SUB_PREFIX_RE = new RegExp("^(" + Object.keys(SUB_LINE_PREFIX).join("|") + ")\\s*:\\s*(.+)$", "i");
   var SUB_CAP = { uids: 5e4, upNames: 5e4, bvids: 5e4 };
   var SUB_CAP_DEFAULT = 5e3;
-  function migrateSub(obj) {
-    return obj || {};
-  }
   function sanitizeSubRules(rawRules) {
     const out = {};
     for (const dim of SUB_DIMS) {
@@ -328,7 +410,7 @@
         if (!v || seen.has(v)) continue;
         seen.add(v);
         clean.push(v);
-        if (clean.length >= max) break;
+        if (clean.length > max) throw new Error(dim + " 超过 " + max + " 条上限");
       }
       if (clean.length) out[dim] = clean;
     }
@@ -337,18 +419,26 @@
   function parseSubscription(text) {
     const t = (text || "").trim();
     if (!t) throw new Error("空内容");
+    if (/^\s*<|^\[\s*(?:[\]{"\d]|$)/im.test(t) || /^(?:[45]\d\d[: ]+)?(?:bad gateway|service unavailable|not found|forbidden|gateway timeout|internal server error)$/i.test(t))
+      throw new Error("需要 JSON 对象或纯文本名单");
     if (t[0] === "{") {
-      const obj = migrateSub(JSON.parse(t));
-      const meta2 = obj && obj.meta && typeof obj.meta === "object" ? obj.meta : {};
-      let rawRules = obj && obj.rules;
-      if (!rawRules && obj && obj.config && obj.config.block) rawRules = obj.config.block;
-      return { meta: meta2, rules: sanitizeSubRules(rawRules) };
+      const obj = JSON.parse(t);
+      const meta2 = obj.meta && typeof obj.meta === "object" ? obj.meta : {};
+      const raw = "rules" in obj ? obj.rules : obj.config?.block;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("缺少规则对象");
+      if (Object.keys(raw).length && !SUB_DIMS.some((dim) => dim in raw)) throw new Error("未识别订阅规则");
+      for (const dim of SUB_DIMS) {
+        if (!(dim in raw)) continue;
+        if (!Array.isArray(raw[dim]) || raw[dim].some((x) => typeof x !== "string" || !x.trim()))
+          throw new Error(dim + " 需要非空字符串数组");
+      }
+      return { meta: meta2, rules: sanitizeSubRules(raw) };
     }
     const meta = {};
     const buckets = {};
     for (let line of t.split(/\r?\n/)) {
       line = line.trim();
-      if (!line) continue;
+      if (!line || line[0] === "#") continue;
       if (line[0] === "!") {
         const m = line.slice(1).match(/^\s*([a-zA-Z][\w-]*)\s*:\s*(.+)$/);
         if (m) meta[m[1]] = m[2].trim();
@@ -361,6 +451,7 @@
       const val = pm ? pm[2].trim() : line;
       (buckets[dim] = buckets[dim] || []).push(val);
     }
+    if (!Object.keys(buckets).length) throw new Error("未找到订阅规则");
     return { meta, rules: sanitizeSubRules(buckets) };
   }
 
@@ -371,6 +462,11 @@
     reviewMode: false,
     // 审查模式：被拦视频不删/不隐，而是标记+就地放行，便于核对防误伤
     rightClickBlock: true,
+    rightClickPages: { 首页: "inherit", 热门: "inherit", 排行榜: "inherit", 搜索页: "inherit", 播放页: "inherit", 动态: "inherit", 其他: "inherit" },
+    badgeCompact: false,
+    searchMode: "global",
+    rightClickCommentMode: "header",
+    // 评论正文右键保留原生菜单；用户名/头像/时间才弹脚本菜单
     cardHoverBtn: false,
     // 悬停卡片时显示快捷「拉黑」浮层按钮（独立浮层，不改 B 站卡片 DOM）
     fuzzyMatch: true,
@@ -393,6 +489,19 @@
       maxViews: 0,
       minLikes: 0,
       maxLikes: 0,
+      maxAgeDays: 0,
+      // 发布超过 N 天屏蔽；0=不启用
+      minAgeDays: 0,
+      // 发布不足 N 天屏蔽；0=不启用
+      // UP 画像（需要 card 接口；仅在「精确过滤」开启时生效，默认全关）
+      minUpLevel: 0,
+      // 低于此等级屏蔽；0=不启用
+      minUpFans: 0,
+      // 低于此粉丝数屏蔽；0=不启用
+      minUpAgeDays: 0,
+      // 注册不足 N 天屏蔽；0=不启用
+      upProfileMode: "all",
+      // all=所有已配置条件同时命中；any=任一命中
       spamLikeRatio: 0,
       // %；>0 时，点赞率(点赞/播放)低于此值且播放≥下方阈值的视频判为营销号/搬运号（仅 feed 有点赞数据时生效）
       spamMinViews: 10,
@@ -405,17 +514,31 @@
       upBio: []
       // UP 简介关键词黑名单（支持 /正则/）
     },
-    allow: { keywords: [], upNames: [], uids: [] },
+    allow: { keywords: [], upNames: [], uids: [], bvids: [], tags: [], partitions: [] },
     hideAd: false,
     hideLiveCard: false,
     // 屏蔽信息流里的直播推荐卡（首页/动态里链向 live.bilibili.com 的卡）
+    hidePgc: false,
+    // 屏蔽番剧/影视/OGV 卡（接口 goto=bangumi 或 /bangumi/play/ 链接）
+    hideCourse: false,
+    // 屏蔽课程卡（goto=cheese 或 /cheese/play/ 链接）
+    hideArticle: false,
+    // 屏蔽专栏/文章卡（goto=article 或 /read/cv 链接）
+    hideVertical: false,
+    // 屏蔽竖屏视频（接口 dimension 高>宽；部分接口不返回 dimension）
+    hideDynamicTypes: [],
+    // 动态流 type 黑名单（DYNAMIC_TYPE_*）；空=不启用
+    hideFloorBadgeCard: false,
+    // 屏蔽首页带角标的整宽推广单卡（.floor-single-card:has(.badge)；:has 需新内核）
     hideHotSearch: false,
     apiFilters: false,
-    // 精确过滤总开关（关闭时完全不联网）
+    // 只控制精确过滤与 UID 名称补全，订阅和账号操作另行触发
     hideCharging: false,
     // 充电专属视频（API）
     boostFeedLoad: false,
     // 增大首页推荐每次请求的视频数（拦截层删项后仍保持信息流饱满）
+    searchStrict: false,
+    // 严格搜索：会漏掉相关结果，默认关
     // —— 评论区过滤（独立一套，读评论组件 __data；仅在有评论的页面生效）——
     comment: {
       enabled: false,
@@ -426,8 +549,24 @@
       // 评论用户名精确黑名单
       userNameKeywords: [],
       // 评论用户名昵称关键词黑名单（支持 /正则/）
+      uids: [],
+      // 评论者 UID 黑名单（稳定身份；用户名会改名/重名）
+      allowUids: [],
+      // 评论者 UID 白名单
+      allowNames: [],
+      // 评论者用户名白名单（无 UID 的旧数据兜底）
       minLevel: 0,
       // 评论者等级低于此值则隐藏（0=不启用）
+      minWords: 0,
+      // 评论正文少于 N 字则隐藏（0=不启用；按去 @/表情后的码点计）
+      minCmtLikes: 0,
+      // 评论点赞低于 N 则隐藏（0=不启用；拿不到点赞数据时跳过）
+      noPunctMinWords: 0,
+      // 无标点且至少 N 字则隐藏（0=不启用；治无断句长评）
+      maxCmtReplies: 0,
+      // 评论回复数超过 N 则隐藏（0=不启用；拿不到回复数时跳过）
+      onlySenior: false,
+      // 只保留硬核会员评论（默认关；数据缺失时跳过，不误伤）
       hideNoFace: false,
       // 默认头像且非会员（小号/水军特征）
       hideEmojiOnly: false,
@@ -511,10 +650,32 @@
       return null;
     }
   }
+  function isRecord(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+  }
+  function validStoredConfig(data, defaults = DEFAULT_CONFIG) {
+    if (!isRecord(data)) return false;
+    for (const [key, value] of Object.entries(data)) {
+      if (!Object.prototype.hasOwnProperty.call(defaults, key)) continue;
+      const ref = defaults[key];
+      if (key === "subscriptions") {
+        if (!Array.isArray(value) || value.some((s) => !isRecord(s) || typeof s.url !== "string")) return false;
+      } else if (Array.isArray(ref)) {
+        if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) return false;
+      } else if (isRecord(ref)) {
+        if (!validStoredConfig(value, ref)) return false;
+      } else if (typeof value !== typeof ref) return false;
+    }
+    return true;
+  }
   function pickStats(src) {
     const out = {};
     if (!src || typeof src !== "object") return out;
-    for (const k of STATS_FIELDS) if (src[k] !== void 0) out[k] = src[k];
+    for (const k of STATS_FIELDS) {
+      if (k === "ruleStats" || k === "uidNames") {
+        if (isRecord(src[k])) out[k] = src[k];
+      } else if (Number.isFinite(src[k])) out[k] = src[k];
+    }
     return out;
   }
   function loadConfig() {
@@ -522,7 +683,9 @@
     if (!raw) return deepMerge(structuredClone(DEFAULT_CONFIG), pickStats(readJson(STATS_KEY)));
     try {
       const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-      const cfg = deepMerge(structuredClone(DEFAULT_CONFIG), migrateConfig(parsed));
+      const migrated = migrateConfig(parsed);
+      if (!validStoredConfig(migrated)) throw new Error("存档字段类型异常");
+      const cfg = deepMerge(structuredClone(DEFAULT_CONFIG), migrated);
       return deepMerge(cfg, pickStats(readJson(STATS_KEY)));
     } catch (e) {
       try {
@@ -555,8 +718,9 @@
   }
   function pushBackup(raw, reason, rules) {
     try {
-      const ts = Date.now();
       const list = loadBackups();
+      let ts = Date.now();
+      while (list.some((b) => b.ts === ts)) ts++;
       list.unshift({ ts, version: VERSION, reason, rules });
       const keep = list.slice(0, BACKUP_MAX);
       GM_setValue(backupBlobKey(ts), raw);
@@ -573,11 +737,13 @@
       const raw = loadBackupRaw(b);
       if (!raw) return false;
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return false;
+      if (!validStoredConfig(migrateConfig(parsed))) return false;
       const cur = GM_getValue(STORE_KEY, null);
       if (typeof cur === "string") pushBackup(cur, "restore", countRules(readJson(STORE_KEY)));
       GM_setValue(STORE_KEY, raw);
-      deepMerge(CONFIG, loadConfig());
+      onUidListSaved?.([]);
+      CONFIG.disabled = {};
+      deepMerge(CONFIG, stripStats(loadConfig()));
       baseSnapshot = snapshotConfig();
       return true;
     } catch (e) {
@@ -607,6 +773,8 @@
     return stripStats(structuredClone(CONFIG));
   }
   function mergeList(base, mine, theirs) {
+    if (base.length === theirs.length && base.every((x, i) => x === theirs[i]) && mine.every((x) => typeof x === "string"))
+      return [...new Set(mine)];
     const keyOf = (x) => typeof x === "string" ? x : x && typeof x === "object" && x.url ? "u:" + String(x.url) : JSON.stringify(x);
     const baseMap = new Map(base.map((x) => [keyOf(x), x]));
     const mineMap = new Map(mine.map((x) => [keyOf(x), x]));
@@ -650,11 +818,16 @@
     }
     return out;
   }
-  function saveConfig() {
-    timed("config.save", saveConfigInner);
+  function saveConfig(expectedRemoval = 0) {
+    timed("config.save", () => saveConfigInner(expectedRemoval));
   }
-  function saveConfigInner() {
-    const stored = readJson(STORE_KEY);
+  var onUidListSaved;
+  function setUidListListener(fn) {
+    onUidListSaved = fn;
+  }
+  function saveConfigInner(expectedRemoval) {
+    const raw = readJson(STORE_KEY);
+    const stored = configRescue.corrupted && !validStoredConfig(raw) ? null : raw;
     const mine = snapshotConfig();
     const merged = stored ? threeWayMerge(baseSnapshot, mine, stripStats(migrateConfig(stored))) : mine;
     if (stored) {
@@ -663,39 +836,80 @@
       const drop = before - after;
       if (before > 0 && (after === 0 || drop >= SHRINK_ALERT_MIN)) {
         pushBackup(JSON.stringify(stored), "shrink", before);
-        notify(`⚠ 规则条数从 ${before} 降到 ${after}。若非你本人操作，可在「工具 → 🗂 配置备份」里恢复。`);
+        if (drop !== expectedRemoval) notify(`规则数从 ${before} 降到 ${after}。如有误，请在「工具 → 配置备份」恢复。`);
       }
     }
+    CONFIG.disabled = {};
     deepMerge(CONFIG, merged);
     GM_setValue(STORE_KEY, JSON.stringify(merged));
     baseSnapshot = structuredClone(merged);
+    onUidListSaved?.(CONFIG.block.uids);
     saveStats();
   }
+  var statsBase = structuredClone(pickStats(CONFIG));
   var statsTimer = null;
-  function saveStats() {
+  function saveStats(resetCount = false) {
     if (statsTimer) {
       clearTimeout(statsTimer);
       statsTimer = null;
     }
-    const out = {};
-    for (const k of STATS_FIELDS) out[k] = CONFIG[k];
+    const remote = pickStats(readJson(STATS_KEY));
+    if (!resetCount && typeof remote.blockedCount === "number" && CONFIG.blockedCount >= statsBase.blockedCount) {
+      CONFIG.blockedCount = remote.blockedCount + (CONFIG.blockedCount - statsBase.blockedCount);
+    }
+    for (const [key, count] of Object.entries(remote.ruleStats || {})) {
+      if (typeof count !== "number" || UNSAFE_KEYS.has(key)) continue;
+      const delta = (CONFIG.ruleStats[key] || 0) - (statsBase.ruleStats[key] || 0);
+      if (delta >= 0) CONFIG.ruleStats[key] = count + delta;
+    }
+    if (remote.ruleStatsSince > 0 && (!CONFIG.ruleStatsSince || CONFIG.ruleStatsSince > remote.ruleStatsSince))
+      CONFIG.ruleStatsSince = remote.ruleStatsSince;
+    const out = pickStats(CONFIG);
     GM_setValue(STATS_KEY, JSON.stringify(out));
+    statsBase = structuredClone(out);
   }
   function scheduleStatsSave() {
     if (statsTimer) clearTimeout(statsTimer);
     statsTimer = setTimeout(saveStats, SAVE_DEBOUNCE_MS);
   }
   baseSnapshot = snapshotConfig();
+  var remoteRevision = 0;
+  var syncPending = false;
+  function watchConfigSync() {
+    const ready2 = !syncPending;
+    const revision = remoteRevision;
+    return () => ready2 && revision === remoteRevision;
+  }
+  function watchConfig() {
+    const synced = watchConfigSync();
+    const raw = GM_getValue(STORE_KEY, null);
+    return () => synced() && raw === GM_getValue(STORE_KEY, null);
+  }
   function installConfigSync(onAdopt) {
     if (typeof GM_addValueChangeListener !== "function") return;
     let syncTimer = null;
     GM_addValueChangeListener(STORE_KEY, (_name, _old, _new, remote) => {
       if (!remote) return;
+      remoteRevision++;
+      syncPending = true;
+      if (onUidListSaved) {
+        try {
+          const uids = JSON.parse(String(_new))?.block?.uids;
+          onUidListSaved(Array.isArray(uids) ? uids : []);
+        } catch {
+          onUidListSaved([]);
+        }
+      }
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => {
         syncTimer = null;
-        deepMerge(CONFIG, loadConfig());
+        if (statsTimer) saveStats();
+        const fresh = loadConfig();
+        CONFIG.disabled = {};
+        deepMerge(CONFIG, fresh);
+        statsBase = structuredClone(pickStats(fresh));
         baseSnapshot = snapshotConfig();
+        syncPending = false;
         onAdopt();
       }, SYNC_COALESCE_MS);
     });
@@ -703,6 +917,9 @@
   function isRuleDisabled(path, line) {
     const off = CONFIG.disabled[path];
     return Array.isArray(off) && off.indexOf(line) >= 0;
+  }
+  function subRulePath(url, dim) {
+    return "sub:" + url + ":" + dim;
   }
   function setRuleDisabled(path, line, off) {
     const list = Array.isArray(CONFIG.disabled[path]) ? CONFIG.disabled[path] : CONFIG.disabled[path] = [];
@@ -725,7 +942,10 @@
     const rules = {};
     for (const dim of SUB_DIMS) {
       const arr = b[dim];
-      if (Array.isArray(arr) && arr.length) rules[dim] = arr.filter((x) => typeof x === "string");
+      if (!Array.isArray(arr)) continue;
+      const muted = new Set(CONFIG.disabled["block." + dim]);
+      const active2 = arr.filter((x) => typeof x === "string" && !muted.has(x));
+      if (active2.length) rules[dim] = active2;
     }
     return JSON.stringify(
       {
@@ -776,9 +996,9 @@
         if (!Array.isArray(base[k])) base[k] = [];
         const seen = new Set(base[k].map(String));
         for (const it of v) {
-          if (base[k].length >= IMPORT_ARRAY_CAP) break;
           const s = String(it);
           if (!seen.has(s)) {
+            if (base[k].length >= IMPORT_ARRAY_CAP) throw new RangeError("合并后单项名单超过 50000 条，未导入");
             seen.add(s);
             base[k].push(it);
           }
@@ -818,7 +1038,12 @@
   // src/util.ts
   function getCookie(name) {
     const m = document.cookie.match(new RegExp("(^|;\\s*)" + name + "=([^;]*)"));
-    return m ? decodeURIComponent(m[2]) : "";
+    if (!m) return "";
+    try {
+      return decodeURIComponent(m[2]);
+    } catch {
+      return "";
+    }
   }
   function parseDuration(s) {
     if (!s) return null;
@@ -850,15 +1075,29 @@
   }
 
   // src/cardinfo.ts
+  var DYNAMIC_TYPE_LABELS = {
+    DYNAMIC_TYPE_AV: "视频",
+    DYNAMIC_TYPE_DRAW: "图文",
+    DYNAMIC_TYPE_WORD: "纯文字",
+    DYNAMIC_TYPE_FORWARD: "转发",
+    DYNAMIC_TYPE_LIVE_RCMD: "直播推荐",
+    DYNAMIC_TYPE_LIVE: "直播",
+    DYNAMIC_TYPE_PGC: "番剧/影视",
+    DYNAMIC_TYPE_COURSES: "课程",
+    DYNAMIC_TYPE_ARTICLE: "专栏",
+    DYNAMIC_TYPE_MUSIC: "音乐",
+    DYNAMIC_TYPE_COMMON_SQUARE: "活动/通用",
+    DYNAMIC_TYPE_NONE: "无内容"
+  };
   var getDetect = () => ({ detectAd: false });
   function configureCardDetect(fn) {
     getDetect = fn;
   }
   function pickText(card, selectors) {
     for (const sel of selectors) {
-      const el = card.querySelector(sel);
-      if (el) {
-        const v = el.getAttribute("title") || el.textContent;
+      const el2 = card.querySelector(sel);
+      if (el2) {
+        const v = el2.getAttribute("title") || el2.textContent;
         if (v && v.trim()) return v.trim();
       }
     }
@@ -869,6 +1108,10 @@
   }
   function cachedCardInfo(card) {
     return card._bfbInfo || null;
+  }
+  function videoIdOf(card) {
+    const link2 = card.querySelector('a[href*="/video/"]');
+    return link2?.getAttribute("href")?.match(/BV[0-9A-Za-z]+/)?.[0] || "";
   }
   function extractCardInfo(card, deepUid = true) {
     const info = { title: "", up: "", uid: "", partition: "", bvid: "", duration: null, views: null, likes: null, isLive: false, isAd: false };
@@ -889,11 +1132,7 @@
       }
     }
     info.partition = pickText(card, CARD_PARTITION_SELECTORS);
-    const aVideo = card.querySelector('a[href*="/video/"]');
-    if (aVideo) {
-      const m = (aVideo.getAttribute("href") || "").match(/(BV[0-9A-Za-z]+)/);
-      if (m) info.bvid = m[1];
-    }
+    info.bvid = videoIdOf(card);
     info.duration = parseDuration(pickText(card, CARD_DURATION_SELECTORS));
     for (const sel of CARD_VIEWS_SELECTORS) {
       const statEl = card.querySelector(sel);
@@ -903,9 +1142,9 @@
       }
     }
     for (const sel of CARD_LIKES_SELECTORS) {
-      const el = card.querySelector(sel);
-      if (el) {
-        info.likes = parseCount(el.textContent);
+      const el2 = card.querySelector(sel);
+      if (el2) {
+        info.likes = parseCount(el2.textContent);
         break;
       }
     }
@@ -918,12 +1157,16 @@
       if (!info.uid) info.uid = (html.match(/"(?:mid|owner_?id|up_?mid)"\s*:\s*"?(\d{2,})"?/) || [])[1] || "";
     }
     if (detectAd && !info.isLive) {
-      const adBadge = () => Array.from(card.querySelectorAll("span,div")).some((el) => {
-        const tx = (el.textContent || "").trim();
+      const adBadge = () => Array.from(card.querySelectorAll("span,div")).some((el2) => {
+        const tx = (el2.textContent || "").trim();
         return tx === "广告" || tx === "赞助" || tx === "推广";
       });
       info.isAd = !!card.querySelector(AD_CARD_SELECTOR) || adBadge();
     }
+    info.isPgc = !!card.querySelector('a[href*="/bangumi/play/"]');
+    info.isCourse = !!card.querySelector('a[href*="/cheese/play/"]');
+    info.isArticle = !!card.querySelector('a[href*="/read/cv"]');
+    info.searchText = text;
     return info;
   }
   function normDynamicItem(it) {
@@ -949,7 +1192,11 @@
       views: parseCount(stat.play),
       likes: null,
       isLive: it.type === "DYNAMIC_TYPE_LIVE_RCMD" || !!major.live_rcmd,
-      isAd: false
+      isAd: false,
+      isPgc: !!major.pgc,
+      isArticle: !!major.opus,
+      dynamicType: typeof it.type === "string" ? it.type : "",
+      pubdate: typeof author.pub_ts === "number" ? author.pub_ts : null
     };
   }
   function normFeedItem(it) {
@@ -960,23 +1207,39 @@
     const ad = it.ad_info || it.cm_info || it.cm || null;
     const adC = ad && (ad.creative_content || ad.creative) || {};
     const rawTitle = it.title || adC.title || adC.description || ad?.title || "";
+    const link2 = String(it.uri || it.jump_url || adC.url || adC.jump_url || "");
+    const cleanTitle = String(rawTitle || "").replace(/<[^>]*>/g, "");
+    const description = String(it.description || adC.description || "");
+    const tags = Array.isArray(it.tag) ? it.tag.map(String) : typeof it.tag === "string" ? it.tag.split(",") : [];
+    const partition = it.tname || it.typename || "";
+    const searchText = [cleanTitle, description, partition, ...tags].filter(Boolean).join(" ");
+    const dim = it.dimension || {};
+    const w = typeof dim.width === "number" ? dim.width : 0;
+    const h = typeof dim.height === "number" ? dim.height : 0;
     return {
-      title: String(rawTitle || "").replace(/<[^>]*>/g, ""),
+      title: cleanTitle,
       // String()：接口偶发非字符串 title 时不抛错
       up: owner.name || it.author || it.name || ad && ad.source_content && ad.source_content.name || "",
       uid: owner.mid != null ? String(owner.mid) : it.mid != null ? String(it.mid) : "",
       // 只认真正的分区字段。曾经兜底取过 rcmd_reason.content，但那是「已关注 / 高播放」这类**推荐理由**，
       // 不是分区；混进来会让 `分区:` 规则和 `part:` 关键词莫名其妙地匹配上推荐角标。
       // JSON 这一路本来就拿得到权威的 tname/typename，没有理由降级去用一个语义不同的字段。
-      partition: it.tname || it.typename || "",
+      partition,
       bvid: it.bvid || "",
-      link: it.uri || it.jump_url || adC.url || adC.jump_url || "",
+      link: link2,
       duration: typeof it.duration === "number" ? it.duration : it.duration ? parseDuration(it.duration) : null,
       views: stat.view != null ? stat.view : stat.play != null ? stat.play : it.play != null ? it.play : null,
       likes: stat.like != null ? stat.like : null,
       // 点赞数（feed JSON 才有；用于营销号低赞率识别）
       isLive: goto === "live",
-      isAd: goto === "ad" || goto === "cm" || !!it.ad_info || !!it.is_ad
+      isAd: goto === "ad" || goto === "cm" || !!it.ad_info || !!it.is_ad,
+      // 内容类型：goto 是 B 站接口的权威字段；链接路径作为兜底。dimension 只有部分接口返回。
+      isPgc: goto === "bangumi" || goto === "pgc" || !!it.ogv_info || /\/bangumi\/play\//.test(link2),
+      isCourse: goto === "cheese" || /\/cheese\/play\//.test(link2),
+      isArticle: goto === "article" || /\/read\/cv/.test(link2),
+      isVertical: goto === "vertical" || w > 0 && h > 0 && h > w,
+      pubdate: typeof it.pubdate === "number" ? it.pubdate : null,
+      searchText
     };
   }
 
@@ -1081,26 +1344,29 @@
     }
     return { plain, regexes, empty: !plain && !regexes.length, plainSrc, plainNorm, regexSrc };
   }
+  function regexText(text) {
+    const clean = stripInvisible(text);
+    return getTrad() ? toSimplified(clean) : clean;
+  }
   function textHit(text, matcher) {
     if (!text || !matcher) return false;
     if (matcher.plain && matcher.plain.test(normMatch(text))) return true;
     if (matcher.regexes.length) {
-      let t = stripInvisible(text);
-      if (getTrad()) t = toSimplified(t);
+      const t = regexText(text);
       for (const r of matcher.regexes) if (r.test(t)) return true;
     }
     return false;
   }
-  function whichHit(text, matcher) {
+  function whichHit(text, matcher, exempt) {
     if (!text || !matcher) return null;
     if (matcher.plain) {
       const t = normMatch(text);
       for (let i = 0; i < matcher.plainNorm.length; i++) {
-        if (t.includes(matcher.plainNorm[i])) return matcher.plainSrc[i];
+        if (!exempt?.has(matcher.plainNorm[i]) && t.includes(matcher.plainNorm[i])) return matcher.plainSrc[i];
       }
     }
     if (matcher.regexes.length) {
-      const t = stripInvisible(text);
+      const t = regexText(text);
       for (let i = 0; i < matcher.regexes.length; i++) {
         if (matcher.regexes[i].test(t)) return matcher.regexSrc[i];
       }
@@ -1148,25 +1414,54 @@
     return out;
   }
 
+  // src/search.ts
+  function searchTerms(href = typeof location !== "undefined" ? location.href : "") {
+    if (!href) return [];
+    try {
+      const u = new URL(href, "https://search.bilibili.com/");
+      const kw = (u.searchParams.get("keyword") || "").trim();
+      return kw ? kw.split(/\s+/).filter(Boolean) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function isSearchPage() {
+    return typeof location !== "undefined" && pageType() === "搜索页";
+  }
+  function searchBluntReason(info, terms = searchTerms()) {
+    if (!terms.length) return null;
+    if (!info.searchText) return null;
+    const hay = normMatch(info.searchText);
+    for (const t of terms) {
+      const needle = normMatch(t);
+      if (needle && !hay.includes(needle)) return `搜索不相关:${t}`;
+    }
+    return null;
+  }
+
   // src/subscriptions/store.ts
   var cached = null;
   function invalidateSubStore() {
     cached = null;
   }
-  function loadSubStore() {
-    if (cached) return cached;
+  function loadSubStore(fresh = false) {
+    if (!fresh && cached) return cached;
     try {
-      cached = JSON.parse(GM_getValue(SUB_STORE_KEY, "") || "{}") || {};
+      const parsed = JSON.parse(GM_getValue(SUB_STORE_KEY, "") || "{}");
+      cached = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     } catch (e) {
       cached = {};
     }
     return cached;
   }
   function saveSubStore(store) {
-    cached = store;
     try {
       GM_setValue(SUB_STORE_KEY, JSON.stringify(store));
-    } catch (e) {
+      cached = store;
+      return true;
+    } catch {
+      invalidateSubStore();
+      return false;
     }
   }
   function collectSubRules() {
@@ -1178,16 +1473,66 @@
       if (!e || !e.ok || !e.rules) continue;
       for (const dim of SUB_DIMS) {
         const arr = e.rules[dim];
-        if (Array.isArray(arr) && arr.length) (merged[dim] = merged[dim] || []).push(...arr);
+        if (!Array.isArray(arr) || !arr.length) continue;
+        const path = subRulePath(sub.url, dim);
+        const muted = CONFIG.disabled[path];
+        if (muted && muted.length) {
+          for (const line of arr) if (!isRuleDisabled(path, line)) (merged[dim] = merged[dim] || []).push(line);
+        } else {
+          (merged[dim] = merged[dim] || []).push(...arr);
+        }
       }
     }
     return merged;
   }
-  if (typeof GM_addValueChangeListener === "function") {
+  function collectSubRuleEntries() {
+    const store = loadSubStore();
+    const out = [];
+    for (const sub of CONFIG.subscriptions || []) {
+      if (!sub || !sub.enabled || !sub.url) continue;
+      const e = store[sub.url];
+      if (!e || !e.ok || !e.rules) continue;
+      for (const dim of SUB_DIMS) {
+        const arr = e.rules[dim];
+        if (!Array.isArray(arr) || !arr.length) continue;
+        for (const line of arr) out.push({ dim, line, url: sub.url });
+      }
+    }
+    return out;
+  }
+  function installSubSync(onChange) {
+    if (typeof GM_addValueChangeListener !== "function") return;
     GM_addValueChangeListener(SUB_STORE_KEY, (_n, _o, _v, remote) => {
-      if (remote) invalidateSubStore();
+      if (!remote) return;
+      const previous = cached;
+      const next2 = loadSubStore(true);
+      const changed = !previous || CONFIG.subscriptions.some(
+        ({ enabled, url }) => enabled && JSON.stringify(previous?.[url]?.rules) !== JSON.stringify(next2[url]?.rules)
+      );
+      onChange(changed);
     });
   }
+
+  // src/rule-dims.ts
+  var RULE_DIMS = [
+    // —— 视频黑名单（顺序即规则体检/枚举顺序）——
+    { key: "block.keywords", scope: "video", field: "keywords", label: "关键词", reasonDim: "关键词", subscribable: true },
+    { key: "block.partitions", scope: "video", field: "partitions", label: "视频分区", reasonDim: "分区", subscribable: true },
+    { key: "block.upNames", scope: "video", field: "upNames", label: "UP 主名", reasonDim: "UP主", subscribable: true },
+    { key: "block.uids", scope: "video", field: "uids", label: "UID", reasonDim: "UID", subscribable: true },
+    { key: "block.bvids", scope: "video", field: "bvids", label: "BV 号", reasonDim: "BV", subscribable: true },
+    { key: "block.tags", scope: "video", field: "tags", label: "视频标签", reasonDim: "标签", subscribable: true, apiNeeds: "tag" },
+    // 组合标签语义太重，不接受订阅下发（与 subscriptions/parse 的 SUB_DIMS 保持一致）
+    { key: "block.dualTags", scope: "video", field: "dualTags", label: "组合标签", reasonDim: "双标签", subscribable: false, apiNeeds: "tag" },
+    { key: "block.upBio", scope: "video", field: "upBio", label: "UP 主简介关键词", reasonDim: "UP简介", subscribable: true, apiNeeds: "card" },
+    // —— 评论黑名单（评论规则不参与订阅）——
+    { key: "comment.keywords", scope: "comment", field: "keywords", label: "评论关键词", reasonDim: "评论关键词", subscribable: false },
+    { key: "comment.userNames", scope: "comment", field: "userNames", label: "评论者用户名", reasonDim: "评论用户", subscribable: false },
+    { key: "comment.uids", scope: "comment", field: "uids", label: "评论者 UID", reasonDim: "评论UID", subscribable: false },
+    { key: "comment.userNameKeywords", scope: "comment", field: "userNameKeywords", label: "用户名关键词", reasonDim: "评论昵称词", subscribable: false }
+  ];
+  var VIDEO_RULE_DIMS = RULE_DIMS.filter((d) => d.scope === "video");
+  var COMMENT_RULE_DIMS = RULE_DIMS.filter((d) => d.scope === "comment");
 
   // src/match/engine.ts
   configureFuzzy(() => CONFIG.fuzzyMatch);
@@ -1217,7 +1562,10 @@
     const u = (dim) => userAndSubLines(dim, sub);
     const blockUidSet = strSet(u("uids"));
     const allowUidSet = strSet(activeLines("allow.uids", CONFIG.allow.uids));
+    const allowBvidSet = strSet(activeLines("allow.bvids", CONFIG.allow.bvids));
     const blockTag = compileLines(u("tags"));
+    const allowTag = compileLines(activeLines("allow.tags", CONFIG.allow.tags));
+    const allowPartition = compileLines(activeLines("allow.partitions", CONFIG.allow.partitions));
     const dualTags = compileDualTags(u("dualTags"));
     const upBio = compileLines(u("upBio"));
     return {
@@ -1232,15 +1580,23 @@
       blockUpNameMap: new Map(ruleLines(u("upNames")).map((x) => [lc(x), x.trim()]).filter(([k]) => k)),
       allowUidSet,
       allowUpNameSet: lcSet(activeLines("allow.upNames", CONFIG.allow.upNames)),
+      allowBvidSet,
+      allowTag,
+      allowPartition,
       // 评论区维度（独立编译）
       cmtKw: compileLines(activeLines("comment.keywords", CONFIG.comment.keywords)),
       cmtUserKw: compileLines(activeLines("comment.userNameKeywords", CONFIG.comment.userNameKeywords)),
-      cmtUserSet: lcSet(activeLines("comment.userNames", CONFIG.comment.userNames)),
+      cmtUserMap: new Map(
+        ruleLines(activeLines("comment.userNames", CONFIG.comment.userNames)).map((x) => [lc(x), x.trim()]).filter(([k]) => k)
+      ),
+      cmtUidSet: new Set(ruleLines(activeLines("comment.uids", CONFIG.comment.uids)).map((x) => x.trim()).filter(Boolean)),
+      cmtAllowUidSet: new Set(ruleLines(activeLines("comment.allowUids", CONFIG.comment.allowUids)).map((x) => x.trim()).filter(Boolean)),
+      cmtAllowNameSet: lcSet(activeLines("comment.allowNames", CONFIG.comment.allowNames)),
       // 是否存在 UID 规则：决定扫描时要不要为缺 UID 的卡做昂贵的 innerHTML 兜底解析
       needUid: blockUidSet.size > 0 || allowUidSet.size > 0,
       // API 维度是否需要拉取（含订阅并入的规则）：标签 = 仅当有专门的「视频标签」规则；简介 = 有简介词。
       // 注意：普通关键词只匹配 标题/UP名/分区（本地、免联网），不再隐式触发每张卡的标签请求。
-      tagActive: !blockTag.empty,
+      tagActive: !blockTag.empty || !allowTag.empty,
       upBioActive: !upBio.empty
     };
   }
@@ -1250,17 +1606,35 @@
     M = buildMatchers();
     ruleVersion++;
   }
-  function isWhitelisted(info) {
-    if (kwHit(M.allowKw, "title", info.title)) return true;
+  function isWhitelisted(info, tags) {
+    if (kwHit(M.allowKw, "title", info.title || "")) return true;
     if (info.up && kwHit(M.allowKw, "up", info.up)) return true;
     if (info.partition && kwHit(M.allowKw, "part", info.partition)) return true;
     if (info.up && M.allowUpNameSet.has(lc(info.up))) return true;
     if (info.uid && M.allowUidSet.has(info.uid)) return true;
+    if (info.bvid && M.allowBvidSet.has(info.bvid)) return true;
+    if (info.partition && textHit(info.partition, M.allowPartition)) return true;
+    if (tags && tags.length && tags.some((t) => textHit(t, M.allowTag))) return true;
     return false;
   }
   var SYNC_DIMS = [
     { match: (i) => CONFIG.hideAd && i.isAd ? "广告卡" : null },
     { match: (i) => CONFIG.hideLiveCard && i.isLive ? "直播卡" : null },
+    // 内容类型：缺字段 = 不命中（DOM/部分接口没有这些信息）。
+    { match: (i) => CONFIG.hidePgc && i.isPgc ? "番剧/影视" : null },
+    { match: (i) => CONFIG.hideCourse && i.isCourse ? "课程" : null },
+    { match: (i) => CONFIG.hideArticle && i.isArticle ? "专栏/文章" : null },
+    { match: (i) => CONFIG.hideVertical && i.isVertical ? "竖屏" : null },
+    // 严格搜索：默认关；只看 searchText，拿不到时跳过（DOM 版只剩可见文本，会漏）。
+    { match: (i) => CONFIG.searchStrict && isSearchPage() ? searchBluntReason(i) : null },
+    {
+      match: (i) => {
+        if (!i.dynamicType) return null;
+        const list = Array.isArray(CONFIG.hideDynamicTypes) ? CONFIG.hideDynamicTypes : [];
+        if (!list.includes(i.dynamicType)) return null;
+        return "动态类型:" + (DYNAMIC_TYPE_LABELS[i.dynamicType] || i.dynamicType);
+      }
+    },
     // 数值阈值：每项独立，任一命中即拦（不是「同时满足」）。两端都填 = 区间外屏蔽。
     {
       match: (i) => {
@@ -1280,6 +1654,17 @@
         return null;
       }
     },
+    // 发布时效：只依赖接口 pubdate；DOM 版通常没有该字段，缺字段跳过而不是判 0。
+    {
+      match: (i) => {
+        const b = CONFIG.block;
+        if (i.pubdate == null || i.pubdate <= 0) return null;
+        const age = (Date.now() / 1e3 - i.pubdate) / 86400;
+        if (b.maxAgeDays > 0 && age > b.maxAgeDays) return `发布>${b.maxAgeDays}天`;
+        if (b.minAgeDays > 0 && age < b.minAgeDays) return `发布<${b.minAgeDays}天`;
+        return null;
+      }
+    },
     // 营销号/搬运号：高播放却极低赞（点赞率异常）。仅在拿得到点赞数(feed 层)时判定。
     {
       match: (i) => {
@@ -1295,9 +1680,15 @@
     // 仅在确定命中后再 kwWhich 回查一次（每次拦截一次，不是每张卡一次）。
     {
       match: (i) => {
-        const field = kwHit(M.blockKw, "title", i.title) ? "title" : i.up && kwHit(M.blockKw, "up", i.up) ? "up" : kwHit(M.blockKw, "part", i.partition) ? "part" : null;
+        if (kwHit(M.blockKw, "title", i.title)) {
+          const words = CONFIG.searchMode === "exempt" && isSearchPage() ? searchTerms() : [];
+          const omit = words.length ? new Set([...words, words.join(" ")].map(normMatch)) : void 0;
+          const hit = whichHit(i.title, M.blockKw.all, omit) || whichHit(i.title, M.blockKw.title, omit);
+          if (hit) return "关键词:" + hit;
+        }
+        const field = i.up && kwHit(M.blockKw, "up", i.up) ? "up" : kwHit(M.blockKw, "part", i.partition) ? "part" : null;
         if (!field) return null;
-        const text = field === "title" ? i.title : field === "up" ? i.up : i.partition;
+        const text = field === "up" ? i.up : i.partition;
         const rule = kwWhich(M.blockKw, field, text);
         return rule ? "关键词:" + rule : "关键词";
       }
@@ -1347,7 +1738,7 @@
       needs: "tag",
       active: () => M.tagActive,
       // 含订阅并入的「视频标签」维度
-      match: (info, ctx) => {
+      match: (_info, ctx) => {
         for (const t of ctx.tags) {
           if (!textHit(t, M.blockTag)) continue;
           return "标签:" + (whichHit(t, M.blockTag) || t);
@@ -1359,7 +1750,7 @@
       source: "tag",
       needs: "tag",
       active: () => M.dualTags.length > 0,
-      match: (info, ctx) => {
+      match: (_info, ctx) => {
         for (const rule of M.dualTags) {
           if (rule.parts.every((p) => ctx.tags.some((t) => lc(t).includes(p)))) return "双标签:" + rule.src;
         }
@@ -1370,45 +1761,103 @@
       source: "view",
       needs: "view",
       active: () => CONFIG.hideCharging,
-      match: (info, ctx) => CONFIG.hideCharging && ctx.view.is_upower_exclusive ? "充电专属" : null
+      match: (_info, ctx) => CONFIG.hideCharging && ctx.view.is_upower_exclusive ? "充电专属" : null
+    },
+    {
+      source: "card",
+      needs: "card",
+      active: () => CONFIG.block.minUpLevel > 0 || CONFIG.block.minUpFans > 0 || CONFIG.block.minUpAgeDays > 0,
+      match: (_info, ctx) => {
+        const b = CONFIG.block;
+        const card = ctx.card || {};
+        const level = card.level_info && typeof card.level_info.current_level === "number" ? card.level_info.current_level : null;
+        const fans = typeof card.fans === "number" ? card.fans : null;
+        const regtime = typeof card.regtime === "number" && card.regtime > 0 ? card.regtime : null;
+        const hits = [];
+        let configured = 0;
+        let available = 0;
+        if (b.minUpLevel > 0) {
+          configured++;
+          if (level != null) {
+            available++;
+            if (level < b.minUpLevel) hits.push(`等级${level}<${b.minUpLevel}`);
+          }
+        }
+        if (b.minUpFans > 0) {
+          configured++;
+          if (fans != null) {
+            available++;
+            if (fans < b.minUpFans) hits.push(`粉丝${fmtFans(fans)}<${fmtFans(b.minUpFans)}`);
+          }
+        }
+        if (b.minUpAgeDays > 0) {
+          configured++;
+          if (regtime != null) {
+            available++;
+            const ageDays = Math.floor(Date.now() / 1e3 - regtime) / 86400;
+            if (ageDays < b.minUpAgeDays) hits.push(`注册${Math.max(0, Math.floor(ageDays))}天<${b.minUpAgeDays}`);
+          }
+        }
+        if (!available) return null;
+        if (b.upProfileMode !== "any" && available < configured) return null;
+        const matched = b.upProfileMode === "any" ? hits.length > 0 : hits.length === configured;
+        return matched ? `UP画像(${hits.join("、")})` : null;
+      }
     },
     {
       source: "card",
       needs: "card",
       active: () => M.upBioActive,
       // 含订阅并入的简介词
-      match: (info, ctx) => {
+      match: (_info, ctx) => {
         if (M.upBio.empty || !textHit(ctx.sign, M.upBio)) return null;
         const rule = whichHit(ctx.sign, M.upBio);
         return rule ? "UP简介:" + rule : "UP简介";
       }
     }
   ];
-  var REASON_RULE_FIELD = {
-    关键词: "keywords",
-    分区: "partitions",
-    UP主: "upNames",
-    UID: "uids",
-    BV: "bvids",
-    标签: "tags",
-    双标签: "dualTags",
-    UP简介: "upBio"
-  };
+  function fmtFans(n) {
+    if (n >= 1e4) return (n / 1e4).toFixed(1).replace(/\.0$/, "") + "万";
+    return String(n);
+  }
+  var REASON_RULE_FIELD = {};
+  for (const d of VIDEO_RULE_DIMS) REASON_RULE_FIELD[d.reasonDim] = d.field;
+  var COMMENT_REASON_FIELD = {};
+  for (const d of COMMENT_RULE_DIMS) COMMENT_REASON_FIELD[d.reasonDim] = d.field;
+  var COMMENT_FIELD_REASON = {};
+  for (const dim of Object.keys(COMMENT_REASON_FIELD)) COMMENT_FIELD_REASON[COMMENT_REASON_FIELD[dim]] = dim;
+  function commentRuleKey(field, line) {
+    const dim = COMMENT_FIELD_REASON[field];
+    const v = line.trim();
+    if (!dim || !v) return null;
+    return dim + ":" + v;
+  }
+  function locateCommentRule(reason) {
+    const i = reason.indexOf(":");
+    if (i <= 0) return null;
+    const field = COMMENT_REASON_FIELD[reason.slice(0, i)];
+    if (!field) return null;
+    const value = reason.slice(i + 1);
+    for (const line of ruleLines(CONFIG.comment[field])) {
+      if (line.trim() === value) return { field, line };
+    }
+    return null;
+  }
   var locIndex = null;
   var locIndexVer = -1;
   function buildLocIndex() {
     const idx = /* @__PURE__ */ new Map();
-    for (const dim of Object.keys(REASON_RULE_FIELD)) {
-      const field = REASON_RULE_FIELD[dim];
-      for (const line of ruleLines(CONFIG.block[field])) {
-        const t = line.trim();
-        if (!t) continue;
-        if (!idx.has(dim + ":" + t)) idx.set(dim + ":" + t, { field, line });
-        const m = !t.startsWith("/") && t.match(/^(?:title|up|part)\s*:\s*(.+)$/i);
-        if (m) {
-          const k = dim + ":" + m[1].trim();
-          if (!idx.has(k)) idx.set(k, { field, line });
-        }
+    const sub = collectSubRules();
+    for (const dim of VIDEO_RULE_DIMS) {
+      const field = dim.field;
+      for (const line of activeLines("block." + field, CONFIG.block[field])) {
+        const key = ruleKeyOf(field, line);
+        if (key) idx.set(key, idx.has(key) ? null : { field, line });
+      }
+      if (!isSubDim(field)) continue;
+      for (const line of sub[field] || []) {
+        const key = ruleKeyOf(field, line);
+        if (key && idx.has(key)) idx.set(key, null);
       }
     }
     return idx;
@@ -1425,7 +1874,15 @@
   }
   var FIELD_REASON_DIM = {};
   for (const dim of Object.keys(REASON_RULE_FIELD)) FIELD_REASON_DIM[REASON_RULE_FIELD[dim]] = dim;
-  var API_FIELDS = /* @__PURE__ */ new Set(["tags", "dualTags", "upBio"]);
+  var API_FIELDS = new Set(VIDEO_RULE_DIMS.filter((d) => d.apiNeeds).map((d) => d.field));
+  function rulePathOf(ref) {
+    if (ref.subUrl) return subRulePath(ref.subUrl, ref.field);
+    return (ref.scope === "comment" ? "comment." : "block.") + ref.field;
+  }
+  function ruleListOf(ref) {
+    if (ref.subUrl) return [];
+    return ref.scope === "comment" ? CONFIG.comment[ref.field] : CONFIG.block[ref.field];
+  }
   function ruleKeyOf(field, line) {
     const dim = FIELD_REASON_DIM[field];
     if (!dim) return null;
@@ -1441,25 +1898,53 @@
   }
   function enumerateRules() {
     const out = [];
-    const sub = collectSubRules();
+    const subEntries = collectSubRuleEntries();
     const seen = /* @__PURE__ */ new Set();
     for (const field of Object.keys(REASON_RULE_FIELD).map((d) => REASON_RULE_FIELD[d])) {
       const dimOn = !API_FIELDS.has(field) || !!CONFIG.apiFilters;
       const path = "block." + field;
-      const own = new Set(ruleLines(CONFIG.block[field]));
-      for (const line of ruleLines(CONFIG.block[field]).concat(isSubDim(field) ? ruleLines(sub[field]) : [])) {
+      for (const line of ruleLines(CONFIG.block[field])) {
         const key = ruleKeyOf(field, line);
         if (!key || seen.has(key)) continue;
         seen.add(key);
-        const isOwn = own.has(line);
-        const disabled = isOwn && isRuleDisabled(path, line);
-        out.push({ key, dim: FIELD_REASON_DIM[field], field, line, own: isOwn, active: dimOn && !disabled, disabled });
+        const disabled = isRuleDisabled(path, line);
+        out.push({ key, dim: FIELD_REASON_DIM[field], scope: "video", field, line, own: true, active: dimOn && !disabled, disabled });
+      }
+      for (const entry of subEntries) {
+        if (entry.dim !== field) continue;
+        const key = ruleKeyOf(field, entry.line);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const disabled = isRuleDisabled(subRulePath(entry.url, field), entry.line);
+        out.push({
+          key,
+          dim: FIELD_REASON_DIM[field],
+          scope: "video",
+          field,
+          line: entry.line,
+          own: false,
+          subUrl: entry.url,
+          active: dimOn && !disabled,
+          disabled
+        });
+      }
+    }
+    const cmtOn = !!CONFIG.comment.enabled;
+    for (const dim of Object.keys(COMMENT_REASON_FIELD)) {
+      const field = COMMENT_REASON_FIELD[dim];
+      const path = "comment." + field;
+      for (const line of ruleLines(CONFIG.comment[field])) {
+        const key = commentRuleKey(field, line);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const disabled = isRuleDisabled(path, line);
+        out.push({ key, dim, scope: "comment", field, line, own: true, active: cmtOn && !disabled, disabled });
       }
     }
     return out;
   }
   function matchRule(info) {
-    if (isWhitelisted(info)) return null;
+    if (CONFIG.searchMode === "off" && isSearchPage() || isWhitelisted(info)) return null;
     for (const d of SYNC_DIMS) {
       const r = d.match(info);
       if (r) return r;
@@ -1476,28 +1961,30 @@
       else if (d.needs === "view") needView = true;
       else if (d.needs === "card") needCard = true;
     }
-    if (needCard) needView = true;
     return { needTag, needView, needCard };
   }
   function apiRulesActive() {
-    if (!CONFIG.apiFilters) return false;
+    if (!CONFIG.apiFilters || CONFIG.searchMode === "off" && isSearchPage()) return false;
     const n = apiNeeds();
     return n.needTag || n.needView || n.needCard;
   }
-  function buildApiCtx(info, view, tags, cardData) {
-    const ctx = { tags: tags || [], view: view || {} };
+  function buildApiCtx(view2, tags, cardData) {
+    const ctx = { tags: tags || [], view: view2 || {}, card: null };
     if (cardData) {
       const c = cardData.card || cardData;
+      ctx.card = c;
       ctx.sign = c.sign || "";
     }
     return ctx;
   }
-  function matchApi(info, view, tags, cardData) {
-    if (isWhitelisted(info)) return null;
-    const ctx = buildApiCtx(info, view, tags, cardData);
+  function matchApi(info, view2, tags, cardData) {
+    if (CONFIG.searchMode === "off" && isSearchPage()) return null;
+    if (isWhitelisted(info, tags || [])) return null;
+    if (view2?.owner && isWhitelisted({ uid: String(view2.owner.mid ?? ""), up: view2.owner.name })) return null;
+    const ctx = buildApiCtx(view2, tags, cardData);
     for (const d of API_DIMS) {
       if (d.source === "tag" && !(tags && tags.length)) continue;
-      if (d.source === "view" && !view) continue;
+      if (d.source === "view" && !view2) continue;
       if (d.source === "card" && !cardData) continue;
       const r = d.match(info, ctx);
       if (r) return r;
@@ -1505,8 +1992,38 @@
     return null;
   }
 
+  // src/block-event.ts
+  function makeBlockEvent(reason, info, source) {
+    return {
+      source,
+      reason,
+      title: String(info?.title ?? ""),
+      up: String(info?.up ?? ""),
+      uid: String(info?.uid ?? ""),
+      bvid: String(info?.bvid ?? ""),
+      link: String(info?.link ?? "")
+    };
+  }
+
   // src/stats.ts
   var blockedLog = [];
+  var blockedTargets = /* @__PURE__ */ new Map();
+  var page = "";
+  function clearBlockedTargets() {
+    blockedTargets.clear();
+    page = location.href;
+  }
+  function networkCandidates() {
+    if (page !== location.href) clearBlockedTargets();
+    return Array.from(blockedTargets.values());
+  }
+  function rememberBlockedTarget(info) {
+    if (page !== location.href) clearBlockedTargets();
+    const key = info.bvid || (info.uid ? "u:" + info.uid + ":" + info.title : "");
+    if (!key) return;
+    blockedTargets.set(key, { ...info });
+    if (blockedTargets.size > BLOCKED_TARGET_MAX) blockedTargets.delete(blockedTargets.keys().next().value);
+  }
   var sessionBlocked = 0;
   function setSessionBlocked(n) {
     sessionBlocked = n;
@@ -1528,17 +2045,8 @@
     if (!CONFIG.ruleStatsSince) CONFIG.ruleStatsSince = Date.now();
     CONFIG.ruleStats[reason] = (CONFIG.ruleStats[reason] || 0) + 1;
   }
-  function logBlocked(reason, info, src) {
-    blockedLog.unshift({
-      title: info && info.title || "",
-      up: info && info.up || "",
-      uid: info && info.uid || "",
-      bvid: info && info.bvid || "",
-      link: info && info.link || "",
-      src: src || "DOM",
-      reason,
-      t: Date.now()
-    });
+  function logBlockedEvent(event) {
+    blockedLog.unshift(event);
     if (blockedLog.length > BLOCKED_LOG_MAX) blockedLog.pop();
   }
   var onRecorded = () => {
@@ -1559,13 +2067,15 @@
       scheduleStatsSave();
     });
   }
-  function recordBlock(reason, info, src) {
-    logBlocked(reason, info, src);
+  function recordBlock(reason, info, source) {
+    const event = makeBlockEvent(reason, info, source);
+    logBlockedEvent(event);
+    if (event.source === "NET") rememberBlockedTarget(info);
     bumpRuleStat(reason);
     sessionBlocked++;
     CONFIG.blockedCount++;
     notifyBatched();
-    log(() => `拦截🚫 ${reason} ${info && info.up ? info.up + " · " : ""}${info && info.title || "(无标题)"}`);
+    log(() => `命中 ${reason} ${info && info.up ? info.up + " · " : ""}${info && info.title || "(无标题)"}`);
   }
 
   // src/net.ts
@@ -1680,7 +2190,7 @@
   var RCMD_RE = /\/x\/web-interface\/(wbi\/)?index\/top\/feed\/rcmd/;
   NET.addPost(filterFeedJson);
   NET.addPre((url) => {
-    if (!CONFIG.boostFeedLoad) return;
+    if (!CONFIG.enabled || !CONFIG.boostFeedLoad) return;
     if (RCMD_RE.test(url) && /[?&]ps=\d+/.test(url)) {
       return url.replace(/([?&]ps=)\d+/, "$130");
     }
@@ -1705,10 +2215,11 @@
         const p = origFetch.call(this, input2, init);
         health.noteRequest(url);
         if (!isFeedUrl(url)) return p;
+        const route = location.href;
         health.feedMatched++;
         return p.then(
           (resp) => resp.clone().json().then((json) => {
-            if (!NET.runJson(url, json)) return resp;
+            if (route !== location.href || !NET.runJson(url, json)) return resp;
             const h = new Headers(resp.headers);
             h.delete("content-encoding");
             h.delete("content-length");
@@ -1740,9 +2251,10 @@
         const url2 = typeof url === "string" ? rewriteRequestUrl(url) : url;
         health.noteRequest(url2);
         if (isFeedUrl(url2)) {
+          const route = location.href;
           health.feedMatched++;
           const filteredText = (getRaw) => {
-            if (self.__bfbText === void 0) self.__bfbText = computeFilteredText(url2, getRaw());
+            if (self.__bfbText === void 0) self.__bfbText = route === location.href ? computeFilteredText(url2, getRaw()) : getRaw();
             return self.__bfbText;
           };
           if (dText && dText.get) {
@@ -1765,7 +2277,7 @@
                   if (self.__bfbResp === void 0) {
                     const orig = dResp.get.call(self);
                     try {
-                      if (orig && typeof orig === "object") NET.runJson(url2, orig);
+                      if (route === location.href && orig && typeof orig === "object") NET.runJson(url2, orig);
                       self.__bfbResp = orig;
                     } catch (e) {
                       self.__bfbResp = orig;
@@ -1814,11 +2326,39 @@
   function harvestShadowRoots(root) {
     if (!root || !root.querySelectorAll) return;
     try {
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot && el.id !== "bfb-overlay-host") addShadowRoot(el.shadowRoot);
+      for (const el2 of root.querySelectorAll("*")) {
+        if (el2.shadowRoot && el2.id !== "bfb-overlay-host") addShadowRoot(el2.shadowRoot);
       }
     } catch (e) {
     }
+  }
+
+  // src/ui/icons.ts
+  var paths = {
+    plus: "M5 12h14M12 5v14",
+    list: "M9 6h11M9 12h11M9 18h11M4 6h.4M4 12h.4M4 18h.4",
+    video: "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M10 9l5 3-5 3Z",
+    user: "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21c0-8 16-8 16 0",
+    check: "M4 12l5 5L20 6",
+    arrow: "M9 5l7 7-7 7",
+    chat: "M4 4h16q2 0 2 2v10q0 2-2 2H9l-6 3V6q0-2 1-2ZM8 9h8M8 13h5",
+    ban: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M6 6l12 12",
+    star: "M10 4l2.1 6L18 12l-5.9 2L10 20l-2-6-6-2 6-2ZM19 2v6m-3-3h6",
+    shield: "M12 2 3.5 5.5v6C3.5 17 8 20.3 12 22c4-1.7 8.5-5 8.5-10.5v-6L12 2ZM8 11.5l2.8 2.8L16 9",
+    search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5",
+    close: "M6 6l12 12M18 6 6 18",
+    external: "M13 4h7v7M20 4l-10 10M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4",
+    sliders: "M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0ZM13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0Z",
+    grid: "M3 3h7v7H3zM14 3h7v7h-7ZM3 14h7v7H3zM14 14h7v7h-7Z",
+    play: "M6 4v16l13-8Z",
+    more: "M5 12h.6m6.1 0h.6m6.1 0h.6",
+    batch: "M7 3h10q4 0 4 4v10q0 4-4 4H7q-4 0-4-4V7q0-4 4-4ZM7.5 12l3 3 6-6",
+    trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+    pause: "M8 5v14M16 5v14",
+    warning: "M12 3 2 21h20L12 3ZM12 10v4m0 3v.1"
+  };
+  function glyph(name) {
+    return `<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="${paths[name]}"/></svg>`;
   }
 
   // src/ui/hooks.ts
@@ -1833,37 +2373,52 @@
   function refreshPanelIfOpen() {
     _refreshPanelIfOpen();
   }
-  function openPanel() {
-    _openPanel();
+  function openPanel(target) {
+    _openPanel(target);
   }
 
   // src/ui/toast.ts
   function updateBadge() {
     let b = document.getElementById("bfb-badge");
     if (!b) {
-      b = document.createElement("div");
+      b = document.createElement("button");
       b.id = "bfb-badge";
       b.title = "点击打开设置";
-      b.onclick = openPanel;
+      b.onclick = () => openPanel();
       document.body.appendChild(b);
     }
     b.classList.toggle("off", !CONFIG.enabled);
     const degraded = CONFIG.enabled && healthDegraded();
     b.classList.toggle("warn", degraded);
-    b.title = degraded ? "⚠ 拦截可能已失效，点开看「工具 → 🩺 运行自检」" : "点击打开设置";
-    b.textContent = CONFIG.enabled ? `${degraded ? "⚠" : "🛡"} 已拦截 ${sessionBlocked}（共${CONFIG.blockedCount}）` : "🛡 已暂停";
+    const label = !CONFIG.enabled ? "已暂停" : degraded ? "请检查过滤状态" : CONFIG.reviewMode ? "审查中" : "过滤中";
+    const count = "本次加载命中 " + sessionBlocked + " 次 · 累计 " + CONFIG.blockedCount + " 次";
+    b.title = label + " · " + count + " · 打开设置";
+    b.setAttribute("aria-label", b.title);
+    b.classList.toggle("compact", CONFIG.badgeCompact);
+    const icon = !CONFIG.enabled ? "pause" : degraded ? "warning" : "shield";
+    if (b.dataset.icon !== icon) {
+      b.dataset.icon = icon;
+      b.innerHTML = glyph(icon);
+      b.appendChild(document.createTextNode(""));
+    }
+    b.lastChild.nodeValue = CONFIG.badgeCompact ? String(sessionBlocked) : !CONFIG.enabled ? label : "命中 " + sessionBlocked + " · 共 " + CONFIG.blockedCount;
+    const status = document.getElementById("bfb-total");
+    if (status && status.textContent !== count) status.textContent = count;
+    const state = document.getElementById("bfb-state");
+    if (state && state.textContent !== label) state.textContent = label;
   }
   function toastContainer() {
     let c = document.getElementById("bfb-toasts");
     if (!c) {
       c = document.createElement("div");
       c.id = "bfb-toasts";
+      c.setAttribute("aria-live", "polite");
       document.body.appendChild(c);
     }
     return c;
   }
   var PLAIN_MS = 4e3;
-  var ACTION_MS = 6e3;
+  var ACTION_MS = 8e3;
   var dismissArmed = false;
   function armDismissOnOutsideClick() {
     if (dismissArmed) return;
@@ -1910,8 +2465,31 @@
   // src/gm.ts
   function gmRequest(opts) {
     if (typeof GM_xmlhttpRequest !== "function") return false;
-    GM_xmlhttpRequest(opts);
-    return true;
+    let finished = false;
+    const timeout = opts.timeout || 15e3;
+    function settle(cb) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      cb();
+    }
+    const timer = setTimeout(() => settle(() => opts.ontimeout?.()), timeout + 500);
+    try {
+      GM_xmlhttpRequest({
+        ...opts,
+        timeout,
+        onload: (r) => settle(() => opts.onload?.call(r, r)),
+        onerror: (r) => settle(() => opts.onerror?.call(r, r)),
+        onabort: () => settle(() => (opts.onabort || opts.ontimeout)?.()),
+        ontimeout: () => settle(() => opts.ontimeout?.())
+      });
+      return true;
+    } catch (error) {
+      clearTimeout(timer);
+      if (finished) throw error;
+      finished = true;
+      return false;
+    }
   }
 
   // src/events.ts
@@ -1955,6 +2533,8 @@
       url,
       timeout: 15e3,
       onload: (r) => {
+        if (/^content-type:\s*(?:text\/html|application\/xhtml\+xml)\b/im.test(r.responseHeaders || ""))
+          return cb(null, "收到网页，请检查订阅原文地址");
         if (!(r.status >= 200 && r.status < 300) || !r.responseText) return cb(null, "HTTP " + r.status);
         if (r.responseText.length > SUB_MAX_LEN) return cb(null, "订阅内容过大（>2MB）");
         cb(r.responseText, null);
@@ -1962,37 +2542,53 @@
       onerror: () => cb(null, "网络错误"),
       ontimeout: () => cb(null, "超时")
     });
-    if (!sent) cb(null, "无 GM_xmlhttpRequest");
+    if (!sent) cb(null, "脚本管理器无法发起联网请求，请检查权限");
   }
   function syncSubscription(url, cb) {
+    const pending2 = crypto.randomUUID();
+    const initial = loadSubStore(true);
+    initial[url] = { ...initial[url], pending: pending2 };
+    if (!saveSubStore(initial)) return cb?.(false, false);
     fetchSubText(url, (text, err) => {
-      const store = loadSubStore();
-      const finish = (patch, ok) => {
-        const prev = store[url] || {};
-        if (ok) {
-          store[url] = patch;
-        } else if (prev.ok && prev.rules) {
-          store[url] = Object.assign(prev, { error: patch.error, lastError: Date.now() });
-        } else {
-          store[url] = Object.assign(prev, patch);
-        }
-        saveSubStore(store);
-        cb?.(ok);
-      };
-      if (err || !text) return finish({ lastSync: Date.now(), ok: false, error: err || "空内容" }, false);
+      const store = loadSubStore(true);
+      const prev = store[url];
+      if (prev?.pending !== pending2) return cb?.(null, false);
+      delete prev.pending;
+      const raw = GM_getValue(STORE_KEY, "");
+      let active2;
       try {
-        const { meta, rules } = parseSubscription(text);
-        const count = SUB_DIMS.reduce((n, d) => n + (rules[d] && rules[d].length || 0), 0);
-        finish({ meta, rules, lastSync: Date.now(), ok: true, count, error: null }, true);
-        const minV = metaGet(meta, "minScriptVersion");
-        if (minV && cmpVer(VERSION, minV) < 0) toast(`订阅「${metaGet(meta, "title") || url}」建议脚本升级到 ≥ ${minV}（部分规则可能未识别）`);
-      } catch (e) {
-        finish({ lastSync: Date.now(), ok: false, error: "解析失败" }, false);
+        const config = raw ? JSON.parse(raw) : CONFIG;
+        active2 = config.subscriptions?.some((s) => s.url === url);
+      } catch {
+        return cb?.(false, false);
       }
+      if (!active2) {
+        delete store[url];
+        saveSubStore(store);
+        return cb?.(null, false);
+      }
+      let next2;
+      try {
+        if (err || !text) throw new Error(err || "空内容");
+        const { meta, rules } = parseSubscription(text);
+        const count = SUB_DIMS.reduce((n, d) => n + (rules[d]?.length || 0), 0);
+        next2 = { meta, rules, lastSync: Date.now(), ok: true, count, error: null };
+      } catch (e) {
+        const error = e instanceof SyntaxError ? "JSON 格式错误" : e.message;
+        store[url] = { ...prev, error, lastError: Date.now() };
+        saveSubStore(store);
+        return cb?.(false, false);
+      }
+      const changed = !prev.ok || JSON.stringify(prev.rules) !== JSON.stringify(next2.rules);
+      store[url] = next2;
+      if (!saveSubStore(store)) return cb?.(false, false);
+      cb?.(true, changed);
+      const minV = metaGet(next2.meta, "minScriptVersion");
+      if (minV && cmpVer(VERSION, minV) < 0) toast("此订阅建议使用 " + minV + " 或更高版本，当前部分规则可能不生效");
     });
   }
   function refreshSubscriptions(force, done) {
-    const store = loadSubStore();
+    const store = loadSubStore(true);
     const urls = new Set((CONFIG.subscriptions || []).map((s) => s && s.url).filter(Boolean));
     let pruned = false;
     for (const k of Object.keys(store)) {
@@ -2009,49 +2605,48 @@
       if (!e || !e.ok) return true;
       return Date.now() - (e.lastSync || 0) >= parseExpires(metaGet(e.meta, "expires"));
     });
-    if (!due.length) return done?.(0);
-    let pending = due.length;
+    if (!due.length) return done?.(0, 0);
+    let pending2 = due.length;
     let changed = 0;
+    let failed = 0;
     due.forEach(
-      (s) => syncSubscription(s.url, (ok) => {
-        if (ok) changed++;
-        if (--pending === 0) {
+      (s) => syncSubscription(s.url, (ok, updated) => {
+        if (updated) changed++;
+        if (ok === false) failed++;
+        if (--pending2 === 0) {
           if (changed) emitRulesChanged();
-          done?.(changed);
+          done?.(changed, failed);
         }
       })
     );
   }
 
   // src/hide.ts
-  function hideEl(el) {
-    const h = el;
+  function hideEl(el2) {
+    const h = el2;
     if (!h.__bfbDisp) {
       h.__bfbDisp = { value: h.style.getPropertyValue("display"), priority: h.style.getPropertyPriority("display") };
     }
     h.style.setProperty("display", "none", "important");
   }
-  function showEl(el) {
-    const h = el;
+  function showEl(el2) {
+    const h = el2;
     const saved = h.__bfbDisp;
     h.__bfbDisp = null;
-    if (!saved) {
-      if (h.style.getPropertyValue("display") === "none") h.style.removeProperty("display");
-      return;
-    }
+    if (!saved) return;
     if (saved.value) h.style.setProperty("display", saved.value, saved.priority);
     else h.style.removeProperty("display");
   }
-  function isHidden(el) {
-    return el.style.getPropertyValue("display") === "none";
+  function isHidden(el2) {
+    return el2.style.getPropertyValue("display") === "none";
   }
 
   // src/comments.ts
   function hostOf(root) {
     return root.host;
   }
-  function asCommentHost(el) {
-    return el && el.tagName && isCommentTag(el.tagName) ? el : null;
+  function asCommentHost(el2) {
+    return el2 && el2.tagName && isCommentTag(el2.tagName) ? el2 : null;
   }
   function cmtCleanMsg(msg, isSub) {
     let s = (msg || "").toString();
@@ -2059,8 +2654,9 @@
     return s.replace(/@[^@\s]+/g, " ").replace(/(\[[^[\]]+\])+/g, " ").trim();
   }
   var EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE00}-\u{FE0F}\u{1F1E6}-\u{1F1FF}\u200d\u{20E3}]/gu;
-  function readCmt(host) {
-    const d = host && host.__data || {};
+  var PUNCT_RE = /[，。！？；：、,.!?;:~～…—"'“”‘’（）()【】《》<>]/;
+  function readCmt(host2) {
+    const d = host2 && host2.__data || {};
     const member = d.member || {};
     const content = d.content || {};
     const lv = member.level_info && member.level_info.current_level;
@@ -2069,25 +2665,50 @@
       uname: ((member.uname || "") + "").trim(),
       mid: d.mid,
       level: typeof lv === "number" ? lv : null,
+      like: typeof d.like === "number" ? d.like : null,
+      replies: typeof d.rcount === "number" ? d.rcount : null,
+      senior: typeof member.is_senior_member === "number" ? !!member.is_senior_member : null,
       noface: (member.avatar || "").endsWith("noface.jpg") && (vipStatus === 0 || vipStatus == null),
       message: (content.message || "") + "",
       members: Array.isArray(content.members) ? content.members : [],
       isUpTop: !!(d.reply_control && d.reply_control.is_up_top),
-      upMid: host ? host.__upMid : void 0,
+      upMid: host2 ? host2.__upMid : void 0,
       // B 站组件挂的视频 UP mid（可能缺，缺则 isUp 白名单不生效）
-      me: host && host.__user ? host.__user.uname : void 0
+      me: host2 && host2.__user ? host2.__user.uname : void 0
       // 当前登录用户名（可能缺）
     };
   }
   function matchComment(c, isSub) {
     const cc = CONFIG.comment;
     if (cc.allowUp && c.upMid != null && c.mid != null && String(c.mid) === String(c.upMid)) return null;
+    if (c.mid != null && M.cmtAllowUidSet.has(String(c.mid))) return null;
+    if (c.uname && M.cmtAllowNameSet.has(lc(c.uname))) return null;
     if (cc.allowPin && !isSub && c.isUpTop) return null;
     if (cc.allowMe && c.me && (c.uname === c.me || c.message.includes("@" + c.me))) return null;
-    if (c.uname && M.cmtUserSet.has(lc(c.uname))) return "评论用户:" + c.uname;
-    if (c.uname && textHit(c.uname, M.cmtUserKw)) return "评论昵称词";
+    if (c.mid != null && M.cmtUidSet.has(String(c.mid))) return "评论UID:" + String(c.mid);
+    if (c.uname) {
+      const userRule = M.cmtUserMap.get(lc(c.uname));
+      if (userRule) return "评论用户:" + userRule;
+      if (textHit(c.uname, M.cmtUserKw)) {
+        const rule = whichHit(c.uname, M.cmtUserKw);
+        return rule ? "评论昵称词:" + rule : "评论昵称词";
+      }
+    }
     const clean = cmtCleanMsg(c.message, isSub);
-    if (textHit(clean, M.cmtKw)) return "评论关键词";
+    if (textHit(clean, M.cmtKw)) {
+      const rule = whichHit(clean, M.cmtKw);
+      return rule ? "评论关键词:" + rule : "评论关键词";
+    }
+    const len = Array.from(clean).length;
+    if (cc.minWords > 0 && len < cc.minWords) return `评论字数<${cc.minWords}`;
+    if (cc.minCmtLikes > 0 && c.like != null && c.like < cc.minCmtLikes) return `评论赞<${cc.minCmtLikes}`;
+    if (cc.noPunctMinWords > 0 && len >= cc.noPunctMinWords && !PUNCT_RE.test(clean)) {
+      return `评论无标点(≥${cc.noPunctMinWords}字)`;
+    }
+    if (cc.maxCmtReplies > 0 && c.replies != null && c.replies > cc.maxCmtReplies) {
+      return `评论回复>${cc.maxCmtReplies}`;
+    }
+    if (cc.onlySenior && c.senior === false) return "非硬核会员";
     if (cc.minLevel > 0 && c.level != null && c.level < cc.minLevel) return `评论等级<${cc.minLevel}`;
     if (cc.hideNoFace && c.noface) return "默认头像非会员";
     if (cc.hideBot && c.uname && COMMENT_BOTS.has(c.uname)) return "AI机器人";
@@ -2097,24 +2718,42 @@
     if (cc.hideEmojiOnly && clean.replace(EMOJI_RE, "").trim() === "") return "纯表情评论";
     return null;
   }
-  function renderPlaceholder(ph, host, reason) {
-    const expanded = !!host.__bfbCmtExpanded;
+  function repliesBoxOf(host2) {
+    const sr = host2.shadowRoot;
+    if (!sr) return null;
+    return sr.querySelector("bili-comment-replies-renderer");
+  }
+  function setRepliesHidden(host2, hidden) {
+    const box = repliesBoxOf(host2);
+    if (!box) return;
+    host2.__bfbCmtReplies = box;
+    if (hidden) hideEl(box);
+    else showEl(box);
+  }
+  function renderPlaceholder(ph, host2, reason) {
+    const expanded = !!host2.__bfbCmtExpanded;
     const txt = ph.querySelector(".bfb-ph-txt");
     const act = ph.querySelector(".bfb-ph-act");
-    if (txt) txt.textContent = (expanded ? "已展开 · 命中：" : "已折叠 · 命中：") + reason;
-    if (act) act.textContent = expanded ? "点击收起 ▴" : "点击展开 ▾";
+    if (txt) txt.textContent = (expanded ? "已展开 · " : "已折叠 · ") + displayReason(reason);
+    if (act) act.textContent = expanded ? "收起" : "展开";
     ph.style.opacity = expanded ? ".6" : "";
-    if (expanded) showEl(host);
-    else hideEl(host);
+    if (expanded) {
+      showEl(host2);
+      setRepliesHidden(host2, false);
+    } else {
+      hideEl(host2);
+      setRepliesHidden(host2, true);
+    }
   }
-  function collapseComment(host, reason) {
-    if (host.__bfbCmtPh && host.__bfbCmtPh.isConnected) {
-      renderPlaceholder(host.__bfbCmtPh, host, reason);
+  function collapseComment(host2, reason) {
+    if (host2.__bfbCmtPh && host2.__bfbCmtPh.isConnected) {
+      renderPlaceholder(host2.__bfbCmtPh, host2, reason);
       return;
     }
-    const parent = host.parentNode;
+    const parent = host2.parentNode;
     if (!parent) {
-      hideEl(host);
+      hideEl(host2);
+      setRepliesHidden(host2, true);
       return;
     }
     const ph = document.createElement("div");
@@ -2122,21 +2761,21 @@
     ph.style.cssText = "display:flex;align-items:center;gap:8px;margin:4px 0;padding:6px 10px;border-radius:8px;background:rgba(251,114,153,.08);border:1px dashed rgba(251,114,153,.45);font-size:12px;color:#9499a0;cursor:pointer;user-select:none;line-height:1.5";
     ph.innerHTML = '<span class="bfb-ph-txt" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><span class="bfb-ph-act" style="color:#fb7299;flex:none"></span>';
     ph.addEventListener("click", function() {
-      host.__bfbCmtExpanded = !host.__bfbCmtExpanded;
-      renderPlaceholder(ph, host, reason);
+      host2.__bfbCmtExpanded = !host2.__bfbCmtExpanded;
+      renderPlaceholder(ph, host2, reason);
     });
-    parent.insertBefore(ph, host);
-    host.__bfbCmtPh = ph;
-    renderPlaceholder(ph, host, reason);
+    parent.insertBefore(ph, host2);
+    host2.__bfbCmtPh = ph;
+    renderPlaceholder(ph, host2, reason);
   }
-  function markComment(host, reason) {
-    let mk = host.__bfbCmtMk;
+  function markComment(host2, reason) {
+    let mk = host2.__bfbCmtMk;
     if (mk && mk.isConnected) {
       const t = mk.querySelector(".tx");
-      if (t) t.textContent = "🔍 审查模式 · 命中：" + reason + "（未隐藏，仅标记）";
+      if (t) t.textContent = "审查模式 · " + displayReason(reason);
       return;
     }
-    const parent = host.parentNode;
+    const parent = host2.parentNode;
     if (!parent) return;
     mk = document.createElement("div");
     mk.className = "bfb-cmt-mk";
@@ -2144,96 +2783,99 @@
     const tx = document.createElement("span");
     tx.className = "tx";
     tx.style.cssText = "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
-    tx.textContent = "🔍 审查模式 · 命中：" + reason + "（未隐藏，仅标记）";
+    tx.textContent = "审查模式 · " + displayReason(reason);
     mk.appendChild(tx);
-    parent.insertBefore(mk, host);
-    host.__bfbCmtMk = mk;
+    parent.insertBefore(mk, host2);
+    host2.__bfbCmtMk = mk;
   }
-  function removeCmtMark(host) {
-    if (host.__bfbCmtMk) {
+  function removeCmtMark(host2) {
+    if (host2.__bfbCmtMk) {
       try {
-        host.__bfbCmtMk.remove();
+        host2.__bfbCmtMk.remove();
       } catch (e) {
       }
-      host.__bfbCmtMk = null;
+      host2.__bfbCmtMk = null;
     }
   }
-  function removeCmtPlaceholder(host) {
-    if (host.__bfbCmtPh) {
+  function removeCmtPlaceholder(host2) {
+    if (host2.__bfbCmtPh) {
       try {
-        host.__bfbCmtPh.remove();
+        host2.__bfbCmtPh.remove();
       } catch (e) {
       }
-      host.__bfbCmtPh = null;
+      host2.__bfbCmtPh = null;
     }
   }
-  var processComment = safe("processComment", function(host, isSub) {
-    if (host.__bfbCmtV === ruleVersion) return;
-    const c = readCmt(host);
+  var processComment = safe("processComment", function(host2, isSub) {
+    if (host2.__bfbCmtV === ruleVersion) return;
+    const c = readCmt(host2);
     if (!c.uname && !c.message) return;
-    host.__bfbCmtV = ruleVersion;
+    host2.__bfbCmtV = ruleVersion;
     const reason = matchComment(c, isSub);
     if (reason) {
       if (CONFIG.reviewMode) {
-        removeCmtPlaceholder(host);
-        showEl(host);
-        markComment(host, reason);
+        removeCmtPlaceholder(host2);
+        showEl(host2);
+        setRepliesHidden(host2, false);
+        markComment(host2, reason);
       } else if (CONFIG.comment.collapse) {
-        removeCmtMark(host);
-        collapseComment(host, reason);
-      } else if (host.__bfbCmtExpanded) {
-        removeCmtPlaceholder(host);
-        removeCmtMark(host);
-        showEl(host);
+        removeCmtMark(host2);
+        collapseComment(host2, reason);
+      } else if (host2.__bfbCmtExpanded) {
+        removeCmtPlaceholder(host2);
+        removeCmtMark(host2);
+        showEl(host2);
+        setRepliesHidden(host2, false);
       } else {
-        removeCmtPlaceholder(host);
-        removeCmtMark(host);
-        hideEl(host);
+        removeCmtPlaceholder(host2);
+        removeCmtMark(host2);
+        hideEl(host2);
+        setRepliesHidden(host2, true);
       }
-      if (!host.__bfbCmtHit) {
-        host.__bfbCmtHit = true;
-        recordBlock(reason, { up: c.uname, title: cmtCleanMsg(c.message, isSub).slice(0, 40) }, "CMT");
+      if (!host2.__bfbCmtHit) {
+        host2.__bfbCmtHit = true;
+        recordBlock(reason, { up: c.uname, uid: c.mid != null ? String(c.mid) : "", title: cmtCleanMsg(c.message, isSub).slice(0, 40) }, "CMT");
       }
     } else {
-      removeCmtPlaceholder(host);
-      removeCmtMark(host);
-      showEl(host);
-      host.style.removeProperty("outline");
-      host.removeAttribute("title");
-      host.__bfbCmtHit = false;
-      host.__bfbCmtExpanded = false;
+      removeCmtPlaceholder(host2);
+      removeCmtMark(host2);
+      showEl(host2);
+      setRepliesHidden(host2, false);
+      host2.__bfbCmtHit = false;
+      host2.__bfbCmtExpanded = false;
     }
   });
   function revertComments() {
     for (const root of shadowRoots) {
-      const host = hostOf(root);
-      if (!host || !isCommentTag(host.tagName)) continue;
-      if (host.__bfbCmtHit || host.__bfbCmtPh || host.__bfbCmtMk || isHidden(host) || host.style.outline) {
-        removeCmtPlaceholder(host);
-        removeCmtMark(host);
-        showEl(host);
-        host.style.removeProperty("outline");
-        host.removeAttribute("title");
-        host.__bfbCmtHit = false;
-        host.__bfbCmtExpanded = false;
-        host.__bfbCmtV = void 0;
+      const host2 = hostOf(root);
+      if (!host2 || !isCommentTag(host2.tagName)) continue;
+      if (host2.__bfbCmtHit || host2.__bfbCmtPh || host2.__bfbCmtMk || isHidden(host2)) {
+        removeCmtPlaceholder(host2);
+        removeCmtMark(host2);
+        showEl(host2);
+        setRepliesHidden(host2, false);
+        host2.__bfbCmtHit = false;
+        host2.__bfbCmtExpanded = false;
+        host2.__bfbCmtV = void 0;
       }
     }
   }
   var lastCmtDiag = "";
   function scanComments() {
+    health.commentRoots = commentRoots.size;
+    health.commentHostSeen = !!document.querySelector("bili-comments");
     if (!CONFIG.enabled || !CONFIG.comment.enabled) {
       revertComments();
       return;
     }
     let cmtHosts = 0;
     for (const root of commentRoots) {
-      const host = hostOf(root);
-      if (!host || !host.isConnected) continue;
-      const isSub = COMMENT_TAGS[host.tagName];
+      const host2 = hostOf(root);
+      if (!host2 || !host2.isConnected) continue;
+      const isSub = COMMENT_TAGS[host2.tagName];
       if (isSub === void 0) continue;
       cmtHosts++;
-      processComment(host, isSub);
+      processComment(host2, isSub);
     }
     if (CONFIG.debug) {
       const tags = {};
@@ -2258,19 +2900,52 @@
     }, 300);
   }
 
-  // src/hotsearch.ts
-  function applyHotSearchStyle() {
-    let st = document.getElementById("bfb-hotsearch-style");
-    if (CONFIG.hideHotSearch) {
+  // src/stylehide.ts
+  var STYLE_HIDES = [
+    {
+      id: "bfb-hotsearch-style",
+      configKey: "hideHotSearch",
+      selector: HOTSEARCH_SELECTORS.join(",")
+    },
+    {
+      id: "bfb-floorbadge-style",
+      configKey: "hideFloorBadgeCard",
+      selector: FLOOR_BADGE_CARD_SELECTOR
+    }
+  ];
+  function styleHideEnabled(spec) {
+    return !!CONFIG.enabled && !!CONFIG[spec.configKey];
+  }
+  function toggleStyle(doc, id, css, on) {
+    let st = doc.getElementById(id);
+    if (on) {
       if (!st) {
-        st = document.createElement("style");
-        st.id = "bfb-hotsearch-style";
-        document.head.appendChild(st);
+        if (!doc.head) return;
+        st = doc.createElement("style");
+        st.id = id;
+        doc.head.appendChild(st);
       }
-      st.textContent = HOTSEARCH_SELECTORS.join(",") + "{display:none !important}";
+      st.textContent = css;
     } else if (st) {
       st.remove();
     }
+  }
+  function applyAllStyleHides(doc = document) {
+    let applied = 0;
+    let matched = 0;
+    for (const spec of STYLE_HIDES) {
+      const on = styleHideEnabled(spec);
+      toggleStyle(doc, spec.id, spec.selector + "{display:none !important}", on);
+      if (on) {
+        applied++;
+        try {
+          matched += doc.querySelectorAll(spec.selector).length;
+        } catch (e) {
+        }
+      }
+    }
+    health.styleHideApplied = applied;
+    health.styleHideMatched = matched;
   }
 
   // src/api.ts
@@ -2298,7 +2973,7 @@
       this.until = Date.now() + backoff;
       if (!wasBlocked) {
         logErr("风控熔断", `code ${code}，暂停联网 ${Math.round(backoff / 1e3)}s`);
-        toast(`⚠️ 触发 B 站风控(code ${code})，已暂停联网 ${Math.round(backoff / 1e3)} 秒以保护账号`, "error");
+        toast(`B 站请求受限，暂停相关请求 ${Math.round(backoff / 1e3)} 秒`, "error");
       }
     }
   };
@@ -2383,7 +3058,13 @@
     const settle = (d) => {
       const cbs = inflight.get(flightKey) || [];
       inflight.delete(flightKey);
-      for (const f of cbs) f(d);
+      for (const f of cbs) {
+        try {
+          f(d);
+        } catch (error) {
+          logErr("API 回调", error);
+        }
+      }
     };
     apiEnqueue((done) => {
       gmGet(url, (j) => {
@@ -2423,10 +3104,6 @@
   function fetchCard(mid, cb) {
     cachedGet(API.card, CARD_CACHE_MAX, "c:", mid, "https://api.bilibili.com/x/web-interface/card?mid=" + encodeURIComponent(mid), (j) => j.data, cb);
   }
-  function cachedUid(bvid) {
-    const d = bvid && API.view.get(bvid);
-    return d && d.owner && d.owner.mid ? String(d.owner.mid) : "";
-  }
 
   // src/rules.ts
   function addEntries(entries) {
@@ -2446,7 +3123,7 @@
     }
     return n;
   }
-  function removeEntries(entries) {
+  function removeEntries(entries, undo = false) {
     const byArr = /* @__PURE__ */ new Map();
     for (const e of entries) {
       let set = byArr.get(e.arr);
@@ -2463,7 +3140,7 @@
       arr.length = w;
     }
     if (n) {
-      saveConfig();
+      saveConfig(undo ? n : 0);
       emitRulesChanged();
     }
     return n;
@@ -2510,6 +3187,70 @@
     return off;
   }
 
+  // src/ui/local-actions.ts
+  function applyLocal(entries, message, network = false) {
+    const added = entries.filter(({ arr, value }) => value && !arr.includes(value));
+    if (!added.length || !addEntries(added)) {
+      toast("名单中已有该规则，请检查是否已停用");
+      return;
+    }
+    const version2 = ruleVersion;
+    const current2 = watchConfig();
+    const url = location.href;
+    const note = !CONFIG.enabled ? "，恢复过滤后生效" : network ? "，下次加载生效" : "";
+    toast(message + note, "success", {
+      label: "撤销",
+      onClick: () => {
+        if (!current2() || ruleVersion !== version2 || location.href !== url || added.some(({ arr, value }) => !arr.includes(value))) {
+          toast("页面或规则已变化，请在名单中核对", "warn");
+          return;
+        }
+        removeEntries(added, true);
+        refreshPanelIfOpen();
+        toast("已撤销本次操作");
+      }
+    });
+    refreshPanelIfOpen();
+  }
+  function authorAllowed(info) {
+    return !!(info.uid && M.allowUidSet.has(info.uid) || info.up && M.allowUpNameSet.has(lc(info.up)));
+  }
+  function videoAction(info, action, network = false) {
+    const video = action === "video" || action === "allowVideo";
+    const allow = action === "allowVideo" || action === "allowUp";
+    const field = video ? "bvids" : info.uid ? "uids" : "upNames";
+    const value = (video ? info.bvid : info.uid || info.up)?.trim();
+    if (!value) return toast("信息不足，未更改名单", "warn");
+    const scope = allow ? "allow" : "block";
+    if (!allow && (video ? isWhitelisted(info) : authorAllowed(info))) {
+      return toast("放行规则优先，未添加屏蔽。可先取消放行。", "warn", {
+        label: "查看白名单",
+        onClick: () => openPanel("allow")
+      });
+    }
+    if (isRuleDisabled(scope + "." + field, value)) {
+      return toast("这条规则已停用，请在名单中重新启用", "warn");
+    }
+    const who = info.up || "UID " + value;
+    const message = allow ? video ? "已加入视频白名单" : "已放行此 UP 主的视频 · " + who : video ? "已在本地屏蔽此视频" : "已在本地屏蔽 UP 主 · " + who + (isWhitelisted(info) ? "，本条仍受白名单保护" : "");
+    applyLocal([{ arr: CONFIG[scope][field], value }], message, network);
+  }
+  function commentAction(uid, name, allow) {
+    const field = allow ? uid ? "allowUids" : "allowNames" : uid ? "uids" : "userNames";
+    if (!allow && (M.cmtAllowUidSet.has(uid) || M.cmtAllowNameSet.has(lc(name)))) {
+      return toast("评论白名单优先，未添加屏蔽", "warn", {
+        label: "查看评论规则",
+        onClick: () => openPanel("comment")
+      });
+    }
+    const value = (uid || name).trim();
+    if (!value || isRuleDisabled("comment." + field, value)) return toast("请检查评论名单中的停用规则", "warn");
+    applyLocal(
+      [{ arr: CONFIG.comment[field], value }],
+      (allow ? "已放行评论者 · " : "已屏蔽评论者 · ") + (name || uid)
+    );
+  }
+
   // src/dom.ts
   var countedEls = /* @__PURE__ */ new WeakSet();
   function clearVisual(card) {
@@ -2521,6 +3262,17 @@
     const cell = cellOf(card);
     if (cell !== card) showEl(cell);
   }
+  function invalidateReusedCard(element) {
+    const card = element.closest("[" + PROCESSED + "]");
+    if (!card) return false;
+    const previous = cachedCardInfo(card);
+    if (!previous || previous.bvid === videoIdOf(card)) return false;
+    countedEls.delete(card);
+    card.removeAttribute(PROCESSED);
+    card.removeAttribute(ATTR_API);
+    clearVisual(card);
+    return true;
+  }
   function markCard(card, reason, info) {
     card.classList.add("bfb-review");
     if (card.querySelector(":scope > .bfb-tag")) return;
@@ -2528,23 +3280,20 @@
     tag.className = "bfb-tag";
     const rs = document.createElement("span");
     rs.className = "rs";
-    rs.textContent = "已判定拦截 · " + reason;
+    rs.textContent = "审查模式 · " + displayReason(reason);
     tag.appendChild(rs);
-    if (info.up || info.uid || info.bvid) {
+    const addPass = (single) => {
       const pass = document.createElement("button");
-      pass.textContent = "✅放行";
-      pass.title = "误伤了？把该 UP 加白名单，永不再拦";
+      pass.textContent = single ? "只放行此视频" : "放行此 UP 主";
       pass.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (info.uid) addToList(CONFIG.allow.uids, info.uid);
-        else if (info.up) addToList(CONFIG.allow.upNames, info.up);
-        else if (info.bvid) addToList(CONFIG.allow.keywords, info.title || info.bvid);
-        toast("已放行：" + (info.up || info.title || info.bvid));
-        refreshPanelIfOpen();
+        videoAction(info, single ? "allowVideo" : "allowUp");
       };
       tag.appendChild(pass);
-    }
+    };
+    if (info.bvid) addPass(true);
+    if (info.up || info.uid) addPass(false);
     card.appendChild(tag);
   }
   var gutterBoxes = /* @__PURE__ */ new Set();
@@ -2593,6 +3342,19 @@
     armGutterResize();
     applyGutterFix(box);
   }
+  function hideOnce(card, info) {
+    card.setAttribute(PROCESSED, "1");
+    blockVideo(card, "手动", info);
+    const version2 = ruleVersion;
+    const url = location.href;
+    return () => {
+      if (ruleVersion !== version2 || url !== location.href || !card.isConnected || videoIdOf(card) !== info.bvid) return false;
+      clearVisual(card);
+      card.removeAttribute(PROCESSED);
+      processCard(card);
+      return true;
+    };
+  }
   function blockVideo(card, reason, info) {
     if (CONFIG.reviewMode) {
       markCard(card, reason, info);
@@ -2614,65 +3376,72 @@
     card.setAttribute(PROCESSED, "1");
     cacheCardInfo(card, info);
     const hit = matchRule(info);
-    if (!hit) log(() => `放行✅ | 标题:${info.title || "(无)"} | UP:${info.up || "(无)"} | 标签:${info.partition || "(无)"}`);
+    if (!hit) log(() => `放行 | 标题:${info.title || "(无)"} | UP:${info.up || "(无)"} | 标签:${info.partition || "(无)"}`);
     if (hit) {
       blockVideo(card, hit, info);
       return;
     }
-    if (info.bvid && apiRulesActive()) evaluateApi(card, info);
+    if (info.bvid && apiRulesActive() && !isWhitelisted(info)) evaluateApi(card, info);
   });
   function evaluateApi(card, info) {
     if (card.getAttribute(ATTR_API)) return;
     card.setAttribute(ATTR_API, "1");
+    const version2 = ruleVersion;
+    const route = location.href;
+    const valid = () => CONFIG.enabled && CONFIG.apiFilters && version2 === ruleVersion && card.isConnected && route === location.href && cachedCardInfo(card) === info && videoIdOf(card) === info.bvid;
     const need = apiNeeds();
-    let view = null;
+    const needView = need.needView || need.needCard && !info.uid;
+    let view2 = null;
     let tags = null;
     let cardData = null;
-    let pending = 1;
+    let pending2 = 1;
     const finish = () => {
-      if (pending > 0) return;
-      if (!CONFIG.enabled || isWhitelisted(info)) return;
-      const hit = matchApi(info, view, tags, cardData);
+      if (pending2 > 0) return;
+      if (!valid() || isWhitelisted(info)) return;
+      const hit = matchApi(info, view2, tags, cardData);
       if (hit) blockVideo(card, hit, info);
       else log(`API放行 | ${info.title || ""}`);
     };
     const afterView = () => {
-      if (need.needCard) {
-        const mid = info.uid || view && view.owner && view.owner.mid;
+      if (need.needCard && valid()) {
+        const mid = info.uid || view2 && view2.owner && view2.owner.mid;
         if (mid) {
-          pending++;
+          pending2++;
           fetchCard(mid, (c) => {
             cardData = c;
-            pending--;
+            pending2--;
             finish();
           });
         }
       }
       finish();
     };
-    if (need.needView) {
-      pending++;
+    if (needView) {
+      pending2++;
       fetchView(info.bvid, (v) => {
-        view = v;
-        pending--;
+        view2 = v;
+        pending2--;
         afterView();
       });
+    } else {
+      afterView();
     }
     if (need.needTag) {
-      pending++;
+      pending2++;
       fetchTags(info.bvid, (t) => {
         tags = t;
-        pending--;
+        pending2--;
         finish();
       });
     }
-    pending--;
+    pending2--;
     finish();
   }
-  function queryAllRoots(selector) {
+  function queryAllRoots(selector, skipCommentRoots = false) {
     const out = Array.from(document.querySelectorAll(selector));
     for (const r of shadowRoots) {
       if (!r.host || !r.host.isConnected) continue;
+      if (skipCommentRoots && commentRoots.has(r)) continue;
       try {
         const found = r.querySelectorAll(selector);
         if (found.length) out.push(...found);
@@ -2684,7 +3453,7 @@
   }
   function scanAll() {
     if (!CONFIG.enabled) return;
-    const cards = timed("scan.query", () => queryAllRoots(UNPROCESSED_CARD_SELECTOR));
+    const cards = timed("scan.query", () => queryAllRoots(UNPROCESSED_CARD_SELECTOR, true));
     if (cards.length > health.cardsSeen) health.cardsSeen = cards.length;
     timed(
       "scan.cards",
@@ -2696,10 +3465,11 @@
   }
   function rescanAfterRuleChange() {
     timed("rules.rebuild", rebuildRules);
-    queryAllRoots("[" + PROCESSED + "]").forEach((el) => {
-      el.removeAttribute(PROCESSED);
-      el.removeAttribute(ATTR_API);
-      clearVisual(el);
+    applyAllStyleHides();
+    queryAllRoots("[" + PROCESSED + "]", true).forEach((el2) => {
+      el2.removeAttribute(PROCESSED);
+      el2.removeAttribute(ATTR_API);
+      clearVisual(el2);
     });
     scanAll();
     scanComments();
@@ -2730,7 +3500,7 @@
     };
   }
   var installed = false;
-  function startScanner() {
+  function startScanner(onCardRoot) {
     if (installed) return;
     installed = true;
     const scheduler = createScanScheduler({
@@ -2742,23 +3512,31 @@
       safe("observer", (muts) => {
         let touched = false;
         for (const m of muts) {
-          if (!m.addedNodes || !m.addedNodes.length) continue;
+          if (m.type === "attributes") {
+            if (m.target instanceof HTMLAnchorElement && invalidateReusedCard(m.target)) touched = true;
+            continue;
+          }
+          if (!m.addedNodes.length) continue;
+          if (m.target instanceof Element && m.target.closest("#bfb-panel,#bfb-badge,#bfb-toasts,.bfb-modal-back")) continue;
+          if (m.target instanceof Element && m.target !== document.body) invalidateReusedCard(m.target);
           touched = true;
           for (const n of m.addedNodes) {
-            const el = n;
-            if (n.nodeType === 1 && el.shadowRoot && el.id !== "bfb-overlay-host") addShadowRoot(el.shadowRoot);
+            const el2 = n;
+            if (n.nodeType === 1 && el2.shadowRoot && el2.id !== "bfb-overlay-host") addShadowRoot(el2.shadowRoot);
           }
         }
         if (!touched) return;
         scheduler.request();
       })
     );
-    observer.observe(document, { childList: true, subtree: true });
+    const options = { childList: true, subtree: true, attributeFilter: ["href"] };
+    observer.observe(document, options);
     const cmtObserver = new MutationObserver(safe("cmtObserver", () => scheduleCommentScan()));
     setShadowRootHandler((root) => {
       const target = root.host && isCommentTag(root.host.tagName) ? cmtObserver : observer;
       try {
-        target.observe(root, { childList: true, subtree: true });
+        if (target === observer && root.mode === "open" && root.host.id !== "bfb-overlay-host") onCardRoot?.(root);
+        target.observe(root, target === cmtObserver ? { childList: true, subtree: true } : options);
       } catch (e) {
       }
     });
@@ -2771,295 +3549,6 @@
     }
   }
 
-  // src/blacklist.ts
-  function resolveUidByBvid(bvid, cb) {
-    fetchView(bvid, (d) => {
-      if (d && d.owner) cb(String(d.owner.mid), d.owner.name || "");
-      else cb("", "");
-    });
-  }
-  var REL_ERR = {
-    "-101": "未登录或登录已过期",
-    "-111": "CSRF 校验失败，请刷新页面重试",
-    "-352": "触发 B 站风控，请稍后再试",
-    22120: "该用户已在你的黑名单中"
-  };
-  var relErr = (code) => code == null ? "" : REL_ERR[String(code)] || "";
-  function relationModify(uid, act, done) {
-    const csrf = getCookie("bili_jct");
-    if (!csrf) {
-      done({ code: -101, msg: "", outcome: "noauth" });
-      return;
-    }
-    gmRequest({
-      method: "POST",
-      url: "https://api.bilibili.com/x/relation/modify",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      // gaia_source=web_main 贴合当前官方 web 端行为，降低被风控/失败概率
-      data: `fid=${encodeURIComponent(uid)}&act=${act}&re_src=11&gaia_source=web_main&csrf=${encodeURIComponent(csrf)}`,
-      withCredentials: true,
-      onload: (res) => {
-        let code = null;
-        let msg = "";
-        try {
-          const j = JSON.parse(res.responseText);
-          code = j.code;
-          msg = j.message || "";
-        } catch (e) {
-        }
-        riskGuard.note(code);
-        done({ code, msg, outcome: "replied" });
-      },
-      onerror: () => done({ code: null, msg: "", outcome: "neterr" })
-    });
-  }
-  function doBlacklist(uid, upName, cb, quiet) {
-    const label = upName || uid;
-    const addLocal = () => {
-      if (upName) setUidName(uid, upName);
-      if (quiet) pushUnique(CONFIG.block.uids, [String(uid)]);
-      else addToList(CONFIG.block.uids, String(uid));
-    };
-    relationModify(uid, 5, ({ code, msg, outcome }) => {
-      addLocal();
-      const ok = code === 0 || code === 22120;
-      if (ok) logBlocked("拉黑", { up: upName || CONFIG.uidNames && CONFIG.uidNames[String(uid)] || "", uid: String(uid) }, "BL");
-      if (!quiet) {
-        if (outcome === "noauth") toast(`未登录，已本地屏蔽「${label}」(未同步账号黑名单)`, "warn");
-        else if (outcome === "neterr") toast(`网络错误，已本地屏蔽：${label}`, "error");
-        else if (code === 0) toast(`已拉黑并同步账号黑名单：${label}（刷新后不再推荐）`, "success", { label: "撤销", onClick: () => unblockUp(String(uid), upName) });
-        else if (code === 22120) toast(`「${label}」此前已在账号黑名单，已本地同步`, "success");
-        else toast(`账号侧拉黑失败（${relErr(code) || msg || "code " + code}），已本地屏蔽：${label}`, "warn");
-      }
-      cb?.(ok, code);
-    });
-  }
-  function unblockUp(uid, upName, cb) {
-    const label = upName || uid;
-    relationModify(uid, 6, ({ code, msg, outcome }) => {
-      removeFromList(CONFIG.block.uids, String(uid));
-      const ok = code === 0 && outcome === "replied";
-      if (outcome === "noauth") toast(`已移出本地屏蔽：${label}（未登录，账号黑名单未变动）`, "warn");
-      else if (outcome === "neterr") toast(`网络错误，已移出本地屏蔽：${label}`, "error");
-      else toast(ok ? `已撤销拉黑：${label}（刷新后恢复推荐）` : `账号侧撤销失败（${relErr(code) || msg || "code " + code}），已移出本地屏蔽：${label}`, ok ? "success" : "warn");
-      cb?.(ok, code);
-    });
-  }
-  var BL_DELAY = 900;
-  var BL_JITTER = 700;
-  function doBlacklistMany(targets, cb, onProgress) {
-    const list = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const t of targets) {
-      const uid = String(t && t.uid || "");
-      if (uid && !seen.has(uid)) {
-        seen.add(uid);
-        list.push({ uid, name: t && t.name || "" });
-      }
-    }
-    let added = 0;
-    let already = 0;
-    let done = 0;
-    let i = 0;
-    const failed = [];
-    let cancelled = false;
-    let finished = false;
-    let timer = null;
-    const noCsrf = !getCookie("bili_jct");
-    const snapshot = (paused) => ({
-      done,
-      added,
-      already,
-      ok: added + already,
-      fail: failed.length,
-      total: list.length,
-      paused: !!paused,
-      wait: paused ? Math.ceil(riskGuard.remaining() / 1e3) : 0,
-      cancelled
-    });
-    const report = (paused) => onProgress?.(snapshot(paused));
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (CONFIG.debug && failed.length) {
-        const byCode = {};
-        failed.forEach((f) => byCode[String(f.code)] = (byCode[String(f.code)] || 0) + 1);
-        log("批量拉黑失败按 code 分布：", byCode, failed);
-      }
-      if (list.length) {
-        saveConfig();
-        emitRulesChanged();
-      }
-      cb?.({ added, already, failed, total: list.length, done, cancelled });
-    };
-    const next = () => {
-      if (cancelled || i >= list.length) return finish();
-      if (riskGuard.blocked()) {
-        report(true);
-        timer = setTimeout(next, riskGuard.remaining() + 50);
-        return;
-      }
-      timer = null;
-      const t = list[i++];
-      doBlacklist(
-        t.uid,
-        t.name,
-        (s, code) => {
-          done++;
-          if (code === 0) added++;
-          else if (code === 22120) already++;
-          else failed.push({ uid: t.uid, code });
-          report(false);
-          if (cancelled) return finish();
-          timer = setTimeout(next, noCsrf ? 0 : BL_DELAY + Math.random() * BL_JITTER);
-        },
-        true
-      );
-    };
-    if (!list.length) finish();
-    else next();
-    return {
-      cancel() {
-        if (finished) return;
-        cancelled = true;
-        if (timer) finish();
-      }
-    };
-  }
-  function blacklistUp(info, cb, cardEl = null) {
-    let uid = info && info.uid ? String(info.uid) : "";
-    let upName = info && info.up || "";
-    let bvid = info && info.bvid || "";
-    if (cardEl) {
-      const live = extractCardInfo(cardEl);
-      uid = uid || live.uid;
-      upName = upName || live.up;
-      bvid = bvid || live.bvid;
-    }
-    if (CONFIG.blacklistCollab && bvid) {
-      toast("正在读取联合投稿名单…");
-      fetchView(bvid, (d) => {
-        const targets = [];
-        if (d && d.owner) targets.push({ uid: d.owner.mid, name: d.owner.name || "" });
-        if (d && Array.isArray(d.staff)) d.staff.forEach((s) => targets.push({ uid: s.mid, name: s.name || "" }));
-        if (!targets.length && uid) targets.push({ uid, name: upName });
-        if (!targets.length) {
-          if (upName) {
-            addToList(CONFIG.block.upNames, upName);
-            toast(`未能解析名单，已按 UP 名本地屏蔽：${upName}`);
-          } else {
-            toast("该卡片信息不足，无法拉黑");
-          }
-          cb?.(false);
-          return;
-        }
-        doBlacklistMany(targets, (r) => {
-          const ok = r.added + r.already;
-          toast(targets.length > 1 ? `联合投稿：已拉黑 ${ok}/${r.total} 位作者${r.failed.length ? `（失败 ${r.failed.length}）` : ""}` : `已拉黑：${targets[0].name || targets[0].uid}`);
-          cb?.(ok > 0);
-        });
-      });
-      return;
-    }
-    if (uid) {
-      doBlacklist(uid, upName, cb);
-      return;
-    }
-    if (bvid) {
-      toast("正在解析该 UP 的 UID…");
-      resolveUidByBvid(bvid, (rid, rname) => {
-        if (rid) {
-          doBlacklist(rid, rname || upName, cb);
-        } else if (upName) {
-          addToList(CONFIG.block.upNames, upName);
-          toast(`未能解析 UID，已按 UP 名本地屏蔽：${upName}`);
-          cb?.(false);
-        } else {
-          toast("未能解析该 UP，已跳过");
-          cb?.(false);
-        }
-      });
-      return;
-    }
-    if (upName) {
-      addToList(CONFIG.block.upNames, upName);
-      toast(`该卡片没拿到 UID/BV，已按 UP 名本地屏蔽：${upName}`);
-    } else {
-      toast("该卡片信息不足，无法拉黑");
-    }
-    cb?.(false);
-  }
-  var BLACKS_PAGE_SIZE = 50;
-  var BLACKS_DELAY = 400;
-  var BLACKS_JITTER = 300;
-  var BLACKS_RETRY_MAX = 4;
-  var BLACKS_MAX_PAGES = 400;
-  function importAccountBlacklist(cb, onProgress) {
-    const uids = [];
-    const names = {};
-    let total = 0;
-    let retries = 0;
-    const finish = (truncated) => {
-      const added = pushUnique(CONFIG.block.uids, uids);
-      for (const uid of Object.keys(names)) setUidName(uid, names[uid]);
-      if (added || Object.keys(names).length) {
-        saveConfig();
-        emitRulesChanged();
-      }
-      cb({ total, fetched: uids.length, added, truncated });
-    };
-    const page = (pn) => {
-      if (pn > BLACKS_MAX_PAGES) return finish(true);
-      if (riskGuard.blocked()) {
-        onProgress?.(uids.length, total, true);
-        setTimeout(() => page(pn), riskGuard.remaining() + 50);
-        return;
-      }
-      const sent = gmRequest({
-        method: "GET",
-        url: `https://api.bilibili.com/x/relation/blacks?re_version=0&ps=${BLACKS_PAGE_SIZE}&pn=${pn}`,
-        withCredentials: true,
-        timeout: 12e3,
-        onload: (r) => {
-          let j = null;
-          try {
-            j = JSON.parse(r.responseText);
-          } catch (e) {
-          }
-          const code = j && typeof j.code === "number" ? j.code : null;
-          riskGuard.note(code);
-          if (code !== null && RISK_CODES.has(code)) {
-            if (++retries > BLACKS_RETRY_MAX) return finish(true);
-            onProgress?.(uids.length, total, true);
-            setTimeout(() => page(pn), riskGuard.remaining() + 50);
-            return;
-          }
-          if (!j || code !== 0 || !j.data) return cb(null);
-          retries = 0;
-          const list = Array.isArray(j.data.list) ? j.data.list : [];
-          total = typeof j.data.total === "number" ? j.data.total : total;
-          for (const it of list) {
-            if (!it || it.mid == null) continue;
-            const uid = String(it.mid);
-            uids.push(uid);
-            if (it.uname) names[uid] = String(it.uname);
-          }
-          onProgress?.(uids.length, total, false);
-          if (list.length >= BLACKS_PAGE_SIZE) setTimeout(() => page(pn + 1), BLACKS_DELAY + Math.random() * BLACKS_JITTER);
-          else finish(false);
-        },
-        onerror: () => cb(null),
-        ontimeout: () => cb(null)
-      });
-      if (!sent) cb(null);
-    };
-    page(1);
-  }
-
   // src/ui/menu/locate.ts
   function elementOf(t) {
     return t instanceof Element ? t : null;
@@ -3067,8 +3556,8 @@
   function findCard(e) {
     const path = e.composedPath && e.composedPath() || [];
     for (const node of path) {
-      const el = elementOf(node);
-      if (el && el.matches(VIDEO_CARD_SELECTOR)) return el;
+      const el2 = elementOf(node);
+      if (el2 && el2.matches(VIDEO_CARD_SELECTOR)) return el2;
     }
     const t = elementOf(e.target);
     return t ? t.closest(VIDEO_CARD_SELECTOR) : null;
@@ -3076,19 +3565,19 @@
   function findVideoPageUp(e) {
     if (pageType() !== "播放页") return null;
     const path = e.composedPath && e.composedPath() || [];
-    let link = null;
+    let link2 = null;
     for (const node of path) {
-      const el = elementOf(node);
-      if (!el) continue;
-      if (isCommentTag(el.tagName) || el.matches(PAGE_HEADER_SELECTOR)) return null;
-      if (!link && el.matches('a[href*="space.bilibili.com"]')) link = el;
+      const el2 = elementOf(node);
+      if (!el2) continue;
+      if (isCommentTag(el2.tagName) || el2.matches(PAGE_HEADER_SELECTOR)) return null;
+      if (!link2 && el2.matches('a[href*="space.bilibili.com"]')) link2 = el2;
     }
-    if (!link) return null;
-    const uid = ((link.getAttribute("href") || "").match(/space\.bilibili\.com\/(\d+)/) || [])[1] || "";
+    if (!link2) return null;
+    const uid = ((link2.getAttribute("href") || "").match(/space\.bilibili\.com\/(\d+)/) || [])[1] || "";
     if (!uid) return null;
-    let up = (link.getAttribute("title") || link.textContent || "").trim();
+    let up = (link2.getAttribute("title") || link2.textContent || "").trim();
     if (!up) {
-      const box = link.closest(VIDEO_PAGE_UP_BOX);
+      const box = link2.closest(VIDEO_PAGE_UP_BOX);
       const nameEl = box && box.querySelector(VIDEO_PAGE_UP_NAME);
       up = (nameEl && (nameEl.getAttribute("title") || nameEl.textContent) || "").trim();
     }
@@ -3097,10 +3586,79 @@
   function findCommentHost(e) {
     const path = e.composedPath && e.composedPath() || [];
     for (const node of path) {
-      const host = asCommentHost(elementOf(node));
-      if (host) return host;
+      const host2 = asCommentHost(elementOf(node));
+      if (host2) return host2;
     }
     return null;
+  }
+  var CMT_HEADER_SEL = COMMENT_HEADER_SELECTORS.join(",");
+  var CMT_BODY_SEL = COMMENT_BODY_SELECTORS.join(",");
+  function commentTargetKind(path) {
+    let header = false;
+    for (const el2 of path) {
+      try {
+        if (el2.matches(CMT_BODY_SEL)) return "body";
+        if (el2.matches(CMT_HEADER_SEL)) header = true;
+      } catch (e) {
+      }
+    }
+    return header ? "header" : "other";
+  }
+  function commentTargetKindOfEvent(e) {
+    const path = e.composedPath && e.composedPath() || [];
+    const els = [];
+    for (const n of path) {
+      const el2 = elementOf(n);
+      if (el2) els.push(el2);
+    }
+    return commentTargetKind(els);
+  }
+
+  // src/targets.ts
+  function view(bv, signal) {
+    return new Promise((resolve) => {
+      const cancel = () => resolve(null);
+      signal?.addEventListener("abort", cancel, { once: true });
+      fetchView(bv, (data) => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(data);
+      });
+    });
+  }
+  async function resolveAccounts(items, current2, signal) {
+    const accounts = /* @__PURE__ */ new Map();
+    let skipped = 0;
+    const checkName = M.allowUpNameSet.size > 0 || !M.allowKw.all.empty || !M.allowKw.up.empty;
+    const add = (uid, name, source, automated) => {
+      if (!/^[1-9]\d*$/.test(uid) || automated && (checkName && !name || isWhitelisted({ uid, up: name }))) {
+        skipped++;
+        return;
+      }
+      if (!accounts.has(uid)) accounts.set(uid, { uid, name, source });
+    };
+    for (const item of items) {
+      if (!current2()) break;
+      const automatic = item.source === "已拦截" || item.source === "页面卡片";
+      if (automatic && (isWhitelisted(item) || item.current?.() === false || item.source === "已拦截" && !matchRule(item))) {
+        skipped++;
+        continue;
+      }
+      const collab = CONFIG.blacklistCollab && !!item.bvid && !item.dynamicType;
+      const needName = automatic && checkName && !item.up;
+      const data = item.bvid && (!item.uid || collab || needName) ? await view(item.bvid, signal) : null;
+      if (!current2()) break;
+      const uid = String(item.uid || data?.owner?.mid || "");
+      const name = data?.owner?.name || item.up || "";
+      if (!uid || needName && !name || data?.owner?.mid && uid !== String(data.owner.mid) || automatic && isWhitelisted({ ...item, uid, up: name })) {
+        skipped++;
+        continue;
+      }
+      add(uid, name, item.source, automatic);
+      if (collab && Array.isArray(data?.staff)) {
+        for (const member of data.staff) add(String(member?.mid || ""), member?.name || "", "合作者", true);
+      }
+    }
+    return { targets: Array.from(accounts.values()), skipped };
   }
 
   // src/ui/confirm.ts
@@ -3108,6 +3666,7 @@
   function baseModal(opts, fill) {
     return new Promise((resolve) => {
       if (current) current.close();
+      const previous = document.activeElement;
       const back = document.createElement("div");
       back.className = "bfb-modal-back";
       const box = document.createElement("div");
@@ -3117,6 +3676,7 @@
       const title = document.createElement("div");
       title.className = "bfb-modal-title";
       title.textContent = opts.title || "确认操作";
+      box.setAttribute("aria-label", title.textContent);
       box.appendChild(title);
       let done = false;
       const ctl = { close: () => settle(null) };
@@ -3125,6 +3685,7 @@
         done = true;
         document.removeEventListener("keydown", onKey, true);
         back.remove();
+        if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
         if (current === ctl) current = null;
         resolve(v);
       };
@@ -3132,14 +3693,21 @@
       const submit = () => settle(valueGetter());
       const cancel = () => settle(null);
       const onKey = (e) => {
-        if (e.key === "Escape") {
+        if (e.isComposing) return;
+        e.stopPropagation();
+        if (e.key === "Tab") {
+          const items = Array.from(box.querySelectorAll("input:enabled,button:enabled,select:enabled"));
+          const i = items.indexOf(document.activeElement);
           e.preventDefault();
-          e.stopPropagation();
+          items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
           cancel();
         } else if (e.key === "Enter") {
           e.preventDefault();
-          e.stopPropagation();
-          submit();
+          const el2 = document.activeElement;
+          if (el2 instanceof HTMLButtonElement && box.contains(el2)) el2.click();
+          else if (!opts.danger && !(el2 instanceof HTMLSelectElement) && box.contains(el2)) submit();
         }
       };
       const filled = fill(box, submit, cancel);
@@ -3151,6 +3719,15 @@
         if (e.target === back) cancel();
       };
       document.addEventListener("keydown", onKey, true);
+      if (opts.anchor) {
+        back.classList.add("bfb-anchored");
+        const r = opts.anchor.getBoundingClientRect();
+        const gap = 6;
+        const below = r.bottom + gap;
+        const top = below + box.offsetHeight <= innerHeight - gap ? below : r.top - gap - box.offsetHeight;
+        box.style.left = Math.max(gap, Math.min(r.left, innerWidth - box.offsetWidth - gap)) + "px";
+        box.style.top = Math.max(gap, Math.min(top, innerHeight - box.offsetHeight - gap)) + "px";
+      }
       (filled.focus || box).focus();
     });
   }
@@ -3198,74 +3775,447 @@
       return { focus: input, value: () => input.value };
     });
   }
+  function chooseAccounts(targets, note) {
+    return baseModal({ title: "确认账号拉黑", danger: true }, (box, submit, cancel) => {
+      const msg = document.createElement("div");
+      msg.className = "bfb-modal-msg";
+      msg.textContent = note;
+      const list = document.createElement("div");
+      list.className = "bfb-targets";
+      const boxes = targets.map((t) => {
+        const row = document.createElement("label");
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.checked = true;
+        row.append(check, " " + (t.name || "") + "  UID " + t.uid + " · " + t.source);
+        list.append(row);
+        return check;
+      });
+      const selected = () => targets.filter((_, i) => boxes[i].checked);
+      const { btns, ok } = mkBtns({ danger: true }, submit, cancel);
+      const apply = btns.lastElementChild;
+      const update = () => {
+        const count = selected().length;
+        apply.disabled = !count;
+        apply.textContent = "拉黑 " + count + " 人";
+      };
+      list.onchange = update;
+      update();
+      box.append(msg, list, btns);
+      return { focus: ok, value: selected };
+    });
+  }
+  function accountProgress(total, stop) {
+    const message = document.createElement("div");
+    message.className = "bfb-modal-msg";
+    message.setAttribute("role", "status");
+    const update = (done, paused) => {
+      message.textContent = (paused ? "风控暂停" : "拉黑中") + " · " + done + " / " + total;
+    };
+    update(0, false);
+    let finish = () => {
+    };
+    baseModal({ title: "联合投稿账号" }, (box, submit, cancel) => {
+      finish = submit;
+      const button = document.createElement("button");
+      button.className = "bfb-modal-btn ghost";
+      button.textContent = "停止后续请求";
+      button.onclick = cancel;
+      box.append(message, button);
+      return { focus: button, value: () => true };
+    }).then((completed) => {
+      if (!completed) stop();
+    });
+    return { update, close: finish };
+  }
+
+  // src/blacklist.ts
+  var REL_ERR = {
+    "-101": "未登录或登录已过期",
+    "-111": "登录校验失败，请刷新页面重试",
+    "-352": "请求受限，请稍后再试",
+    22120: "该用户已在你的黑名单中"
+  };
+  var relErr = (code) => code == null ? "" : REL_ERR[String(code)] || "";
+  function relationModify(uid, act, done) {
+    health.blacklistRequests++;
+    const csrf = getCookie("bili_jct");
+    if (!csrf || !/^[1-9]\d*$/.test(getCookie("DedeUserID"))) {
+      health.blacklistFailed++;
+      done({ code: -101, msg: "", outcome: "noauth" });
+      return;
+    }
+    const sent = gmRequest({
+      timeout: 12e3,
+      method: "POST",
+      url: "https://api.bilibili.com/x/relation/modify",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      // gaia_source=web_main 贴合当前官方 web 端行为，降低被风控/失败概率
+      data: `fid=${encodeURIComponent(uid)}&act=${act}&re_src=11&gaia_source=web_main&csrf=${encodeURIComponent(csrf)}`,
+      withCredentials: true,
+      onload: (res) => {
+        let code = null;
+        let msg = "";
+        try {
+          const j = JSON.parse(res.responseText);
+          code = typeof j.code === "number" ? j.code : null;
+          msg = j.message || "";
+        } catch (e) {
+        }
+        riskGuard.note(code);
+        if (code !== 0 && code !== 22120) health.blacklistFailed++;
+        done({ code, msg, outcome: "replied" });
+      },
+      onerror: failed,
+      ontimeout: failed
+    });
+    function failed() {
+      health.blacklistFailed++;
+      done({ code: null, msg: "", outcome: "neterr" });
+    }
+    if (!sent) failed();
+  }
+  var undoable = /* @__PURE__ */ new Map();
+  setUidListListener((uids) => {
+    if (!undoable.size) return;
+    const current2 = new Set(uids);
+    for (const [uid, record] of undoable) {
+      if (!current2.has(uid)) record.addedLocal = false;
+    }
+  });
+  var serial = 0;
+  var pending = /* @__PURE__ */ new Set();
+  var runningBatch = false;
+  function accountBusy() {
+    return runningBatch || pending.size > 0;
+  }
+  function canUndo(uid, operation) {
+    const record = undoable.get(uid);
+    return !!record && record.operation === operation && record.account === getCookie("DedeUserID") && !accountBusy();
+  }
+  function doBlacklist(uid, upName, cb, quiet = false) {
+    if (pending.has(uid) || !/^[1-9]\d*$/.test(uid)) return cb?.(false, null);
+    pending.add(uid);
+    undoable.delete(uid);
+    const account = getCookie("DedeUserID");
+    const operation = ++serial;
+    relationModify(uid, 5, ({ code, msg, outcome }) => {
+      pending.delete(uid);
+      if (upName) setUidName(uid, upName);
+      const addedLocal = !quiet && addToList(CONFIG.block.uids, uid);
+      const result = code === 0 ? "added" : code === 22120 ? "already" : code === null ? "unknown" : "failed";
+      const reason = { added: "新拉黑", already: "原已拉黑", failed: "账号拉黑失败", unknown: "账号结果未知" }[result];
+      if (result === "added") {
+        undoable.set(uid, { operation, addedLocal, account });
+        if (undoable.size > BLOCKED_LOG_MAX) undoable.delete(undoable.keys().next().value);
+      }
+      logBlockedEvent({ ...makeBlockEvent(reason, { uid, up: upName || CONFIG.uidNames[uid] }, "BL"), operation, accountResult: result });
+      if (!quiet) {
+        const label = upName || uid;
+        if (result === "added") toast(
+          "已拉黑并在本地屏蔽 " + label,
+          "success",
+          { label: "撤销", onClick: () => confirmUnblock(uid, operation, upName, cb) }
+        );
+        else if (result === "already") toast(label + " 已在账号黑名单，已在本地屏蔽", "success");
+        else toast((result === "unknown" ? "账号结果未知，请先核对账号黑名单" : outcome === "noauth" ? "未登录" : relErr(code) || msg || reason) + "，已在本地屏蔽 " + label, "warn");
+      }
+      cb?.(result === "added" || result === "already", code);
+    });
+  }
+  async function confirmUnblock(uid, operation, upName, cb) {
+    if (!canUndo(uid, operation)) return toast("此操作已失效或仍有账号操作在执行", "warn");
+    const confirm = await confirmModal(
+      "撤销对「" + (upName || uid) + "」的拉黑？将从账号黑名单移除，仅移除本次新增且未被删除过的视频 UID 屏蔽。保留原有规则和评论屏蔽。",
+      { title: "撤销拉黑", okText: "撤销", danger: true }
+    );
+    if (confirm) unblockUp(uid, operation, upName, cb);
+  }
+  function unblockUp(uid, operation, upName, cb) {
+    const saved = undoable.get(uid);
+    if (!saved || !canUndo(uid, operation)) {
+      toast("此操作已失效，请核对账号黑名单", "warn");
+      return cb?.(false, null);
+    }
+    pending.add(uid);
+    relationModify(uid, 6, ({ code }) => {
+      pending.delete(uid);
+      if (code === 0) {
+        undoable.delete(uid);
+        if (saved.addedLocal) removeFromList(CONFIG.block.uids, uid);
+        toast("已撤销拉黑 " + (upName || uid) + (saved.addedLocal ? "" : "，本地规则未变"), "success");
+      } else {
+        if (code == null) undoable.delete(uid);
+        toast((code == null ? "撤销结果未知，请核对账号黑名单" : "撤销失败：" + (relErr(code) || code)) + "，本地规则未变", "warn");
+      }
+      cb?.(code === 0, code);
+    });
+  }
+  var BL_DELAY = 900;
+  var BL_JITTER = 700;
+  function doBlacklistMany(targets, cb, onProgress, valid = () => true) {
+    const list = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const t of targets) {
+      const uid = String(t && t.uid || "");
+      if (/^[1-9]\d*$/.test(uid) && !seen.has(uid)) {
+        seen.add(uid);
+        list.push({ uid, name: t && t.name || "" });
+      }
+    }
+    runningBatch = true;
+    const startUrl = location.href;
+    let added = 0;
+    let already = 0;
+    let done = 0;
+    let i = 0;
+    const addedUids = [];
+    const alreadyUids = [];
+    const failed = [];
+    let cancelled = false;
+    let finished = false;
+    let timer = null;
+    const noCsrf = !getCookie("bili_jct");
+    const snapshot = (paused) => ({
+      done,
+      added,
+      already,
+      ok: added + already,
+      fail: failed.length,
+      total: list.length,
+      paused: !!paused,
+      wait: paused ? Math.ceil(riskGuard.remaining() / 1e3) : 0,
+      cancelled
+    });
+    const report = (paused) => onProgress?.(snapshot(paused));
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      runningBatch = false;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (CONFIG.debug && failed.length) {
+        const byCode = {};
+        failed.forEach((f) => byCode[String(f.code)] = (byCode[String(f.code)] || 0) + 1);
+        log("批量拉黑失败按 code 分布：", byCode, failed);
+      }
+      if (done) {
+        const existing = new Set(CONFIG.block.uids);
+        for (const { uid } of list.slice(0, done)) {
+          if (existing.has(uid)) continue;
+          CONFIG.block.uids.push(uid);
+          const record = undoable.get(uid);
+          if (record) record.addedLocal = true;
+        }
+        saveConfig();
+        emitRulesChanged();
+      }
+      cb?.({ added, already, addedUids, alreadyUids, failed, total: list.length, done, cancelled });
+    };
+    const next2 = () => {
+      if (location.href !== startUrl || !valid()) cancelled = true;
+      if (cancelled || i >= list.length) return finish();
+      if (riskGuard.blocked()) {
+        report(true);
+        timer = setTimeout(next2, riskGuard.remaining() + 50);
+        return;
+      }
+      timer = null;
+      const t = list[i++];
+      doBlacklist(
+        t.uid,
+        t.name,
+        (_ok, code) => {
+          done++;
+          if (code === 0) {
+            added++;
+            addedUids.push(t.uid);
+          } else if (code === 22120) {
+            already++;
+            alreadyUids.push(t.uid);
+          } else failed.push({ uid: t.uid, code });
+          report(false);
+          if (cancelled || i >= list.length) return finish();
+          timer = setTimeout(next2, noCsrf ? 0 : BL_DELAY + Math.random() * BL_JITTER);
+        },
+        true
+      );
+    };
+    if (!list.length) finish();
+    else next2();
+    return {
+      cancel() {
+        if (finished) return;
+        cancelled = true;
+        if (timer) finish();
+      }
+    };
+  }
+  var BLACKS_PAGE_SIZE = 50;
+  var BLACKS_DELAY = 400;
+  var BLACKS_JITTER = 300;
+  var BLACKS_RETRY_MAX = 4;
+  var BLACKS_MAX_PAGES = 400;
+  function importAccountBlacklist(cb, onProgress) {
+    const account = getCookie("DedeUserID");
+    if (!/^[1-9]\d*$/.test(account)) return cb(null);
+    const current2 = () => getCookie("DedeUserID") === account;
+    const uids = [];
+    const names = {};
+    let total = 0;
+    let retries = 0;
+    const finish = (truncated) => {
+      if (!current2()) return cb(null);
+      const added = pushUnique(CONFIG.block.uids, uids);
+      for (const uid of Object.keys(names)) setUidName(uid, names[uid]);
+      if (added || Object.keys(names).length) {
+        saveConfig();
+        emitRulesChanged();
+      }
+      cb({ total, fetched: uids.length, added, truncated });
+    };
+    const page2 = (pn) => {
+      if (!current2()) return cb(null);
+      if (pn > BLACKS_MAX_PAGES) return finish(true);
+      if (riskGuard.blocked()) {
+        onProgress?.(uids.length, total, true);
+        setTimeout(() => page2(pn), riskGuard.remaining() + 50);
+        return;
+      }
+      const sent = gmRequest({
+        method: "GET",
+        url: `https://api.bilibili.com/x/relation/blacks?re_version=0&ps=${BLACKS_PAGE_SIZE}&pn=${pn}`,
+        withCredentials: true,
+        timeout: 12e3,
+        onload: (r) => {
+          if (!current2()) return cb(null);
+          let j = null;
+          try {
+            j = JSON.parse(r.responseText);
+          } catch (e) {
+          }
+          const code = j && typeof j.code === "number" ? j.code : null;
+          riskGuard.note(code);
+          if (code !== null && RISK_CODES.has(code)) {
+            if (++retries > BLACKS_RETRY_MAX) return finish(true);
+            onProgress?.(uids.length, total, true);
+            setTimeout(() => page2(pn), riskGuard.remaining() + 50);
+            return;
+          }
+          if (!j || code !== 0 || !j.data || !Array.isArray(j.data.list)) return cb(null);
+          retries = 0;
+          const list = j.data.list;
+          total = typeof j.data.total === "number" ? j.data.total : total;
+          for (const it of list) {
+            if (!/^[1-9]\d*$/.test(String(it?.mid))) return cb(null);
+            const uid = String(it.mid);
+            uids.push(uid);
+            if (it.uname) names[uid] = String(it.uname);
+          }
+          onProgress?.(uids.length, total, false);
+          if (list.length >= BLACKS_PAGE_SIZE) setTimeout(() => page2(pn + 1), BLACKS_DELAY + Math.random() * BLACKS_JITTER);
+          else finish(uids.length < total);
+        },
+        onerror: () => cb(null),
+        ontimeout: () => cb(null)
+      });
+      if (!sent) cb(null);
+    };
+    page2(1);
+  }
+
+  // src/ui/account-result.ts
+  function formatBlockResult(r) {
+    const parts = [r.cancelled ? "已停止" : "已完成", "新增拉黑 " + r.added, "已在黑名单 " + r.already];
+    let unknown = 0;
+    const reasons = /* @__PURE__ */ new Map();
+    for (const { code } of r.failed) {
+      if (code == null) {
+        unknown++;
+        continue;
+      }
+      const reason = REL_ERR[code] || "账号请求失败（" + code + "）";
+      reasons.set(reason, (reasons.get(reason) || 0) + 1);
+    }
+    if (reasons.size) {
+      parts.push(
+        "失败 " + (r.failed.length - unknown) + "（" + [...reasons].map(([reason, n]) => reason + " × " + n).join("、") + "）"
+      );
+    }
+    if (unknown) parts.push("结果未知 " + unknown + "，请核对账号黑名单");
+    if (r.total > r.done) parts.push("未处理 " + (r.total - r.done));
+    if (r.failed.length) parts.push("已为处理过的用户添加本地屏蔽规则");
+    return parts.join(" · ");
+  }
 
   // src/ui/menu/shared.ts
-  function confirmBlacklist(name) {
-    return confirmModal(`确定拉黑「${name}」并写入账号黑名单？
-刷新后不再推荐、不可一键撤销（未登录则仅本地屏蔽）。`, {
-      title: "拉黑确认",
-      okText: "拉黑",
-      danger: true
-    });
+  var preparing = false;
+  async function prepareAccounts(items, note = "", signal) {
+    if (preparing || accountBusy()) {
+      toast("已有名单正在处理，请完成或停止后再试", "warn");
+      return null;
+    }
+    const synced = watchConfigSync();
+    if (!synced()) {
+      toast("正在同步其他标签页的设置，请稍后重新核对名单", "warn");
+      return null;
+    }
+    const current2 = watchConfig();
+    const version2 = ruleVersion;
+    const url = location.href;
+    const account = getCookie("DedeUserID");
+    const collab = CONFIG.blacklistCollab;
+    const valid = () => !signal?.aborted && synced() && version2 === ruleVersion && url === location.href && account === getCookie("DedeUserID") && collab === CONFIG.blacklistCollab;
+    preparing = true;
+    try {
+      const { targets, skipped } = await resolveAccounts(items, valid, signal);
+      if (!valid()) return null;
+      if (!targets.length) {
+        toast("没有可拉黑的目标，已跳过放行、失效或信息不足的记录");
+        return null;
+      }
+      const selected = await chooseAccounts(
+        targets,
+        "确认后将所选用户加入 B 站账号黑名单。未登录、拉黑失败或结果未知时，仍会在本地屏蔽已处理用户的视频。取消不会更改名单。" + (skipped ? " 已跳过 " + skipped + " 项。" : "") + note
+      );
+      if (!selected?.length) return null;
+      if (!current2() || !valid() || items.some((i) => i.current && !i.current())) {
+        toast("页面、账号或规则已变化，请重新核对名单", "warn");
+        return null;
+      }
+      return { selected, valid };
+    } finally {
+      preparing = false;
+    }
+  }
+  async function blacklistUp(info, refresh, comment = false, source = "手动选择") {
+    const plan = await prepareAccounts(
+      [{ ...info, source: comment ? "评论" : source }],
+      comment ? " 同时屏蔽该用户的评论。撤销拉黑会保留评论屏蔽。" : ""
+    );
+    if (!plan || !plan.valid()) return;
+    const { selected, valid } = plan;
+    if (comment) addToList(CONFIG.comment.uids, selected[0].uid);
+    if (selected.length === 1) {
+      doBlacklist(selected[0].uid, selected[0].name || "", refresh);
+    } else {
+      const progress = accountProgress(selected.length, () => controller.cancel());
+      const controller = doBlacklistMany(
+        selected,
+        (r) => {
+          progress.close();
+          toast(formatBlockResult(r), r.failed.length ? "warn" : "success");
+          refresh();
+        },
+        (p) => progress.update(p.done, p.paused),
+        valid
+      );
+    }
   }
 
   // src/ui/menu/context.ts
-  function showVideoPageUpMenu(e) {
-    const info = findVideoPageUp(e);
-    if (!info) return;
-    const label = info.up || "UID " + info.uid;
-    e.preventDefault();
-    e.stopPropagation();
-    closeCtxMenu();
-    const items = [];
-    const sel = selectedText();
-    if (sel) {
-      items.push({
-        label: `🚫 屏蔽含「${sel}」关键词`,
-        act: () => {
-          addToList(CONFIG.block.keywords, sel);
-          toast(`已加入关键词：${sel}`);
-          refreshPanelIfOpen();
-        }
-      });
-    }
-    items.push({
-      label: `🚫 屏蔽 UP「${label}」`,
-      act: () => {
-        addToList(CONFIG.block.uids, info.uid);
-        toast(`已屏蔽 UP：${label}（此后不再向你推荐其视频）`);
-        refreshPanelIfOpen();
-      }
-    });
-    items.push({
-      label: `⛔ 拉黑 UP「${label}」（同步账号黑名单）`,
-      act: () => {
-        confirmBlacklist(label).then((ok) => {
-          if (ok) blacklistUp(info, refreshPanelIfOpen);
-        });
-      }
-    });
-    items.push({
-      label: `⭐ 加入白名单（永不屏蔽此 UP）`,
-      act: () => {
-        addToList(CONFIG.allow.uids, info.uid);
-        toast(`已加入白名单：${label}`);
-        refreshPanelIfOpen();
-      }
-    });
-    if (info.bvid) {
-      items.push({
-        label: `🚫 屏蔽此视频（${info.bvid}）`,
-        act: () => {
-          addToList(CONFIG.block.bvids, info.bvid);
-          toast(`已屏蔽视频：${info.bvid}`);
-          refreshPanelIfOpen();
-        }
-      });
-    }
-    items.push({ label: "⚙️ 打开设置面板", act: openPanel });
-    renderCtxMenu(e, items);
-  }
   var ctxMenuEl = null;
   function closeCtxMenu() {
     if (ctxMenuEl) {
@@ -3280,117 +4230,92 @@
   }
   function onContextMenu(e) {
     closeCtxMenu();
-    if (!CONFIG.enabled || !CONFIG.rightClickBlock) return;
+    if (!CONFIG.enabled || !CONFIG.rightClickBlock || CONFIG.rightClickPages[pageType()] === "off") return;
     if (CONFIG.comment.enabled) {
-      const cmtHost = findCommentHost(e);
-      if (cmtHost) {
-        const c = readCmt(cmtHost);
-        const citems = [];
-        const csel = selectedText();
-        if (csel) {
-          citems.push({
-            label: `🚫 评论含「${csel}」关键词`,
-            act: () => {
-              addToList(CONFIG.comment.keywords, csel);
-              toast(`已加入评论关键词：${csel}`);
-              refreshPanelIfOpen();
-            }
-          });
-        }
-        if (c.uname) {
-          citems.push({
-            label: `🚫 屏蔽评论用户「${c.uname}」`,
-            act: () => {
-              addToList(CONFIG.comment.userNames, c.uname);
-              toast(`已屏蔽评论用户：${c.uname}`);
-              refreshPanelIfOpen();
-            }
-          });
-        }
-        if (citems.length) {
-          e.preventDefault();
-          e.stopPropagation();
-          closeCtxMenu();
-          renderCtxMenu(e, citems);
-          return;
+      const mode = CONFIG.rightClickCommentMode;
+      const allowCommentMenu = e.altKey || mode === "any" || mode !== "alt" && commentTargetKindOfEvent(e) === "header";
+      if (allowCommentMenu) {
+        const cmtHost = findCommentHost(e);
+        if (cmtHost) {
+          const c = readCmt(cmtHost);
+          const citems = [];
+          const csel = selectedText();
+          if (csel) {
+            citems.push({
+              label: `屏蔽评论关键词「${csel}」`,
+              act: () => applyLocal([{ arr: CONFIG.comment.keywords, value: csel }], "已加入评论关键词")
+            });
+          }
+          if (c.uname) {
+            const uid = c.mid != null ? String(c.mid) : "";
+            citems.push({
+              label: `屏蔽评论用户「${c.uname}」${uid ? "（UID " + uid + "）" : "（按用户名）"}`,
+              act: () => commentAction(uid, c.uname, false)
+            });
+          }
+          if (citems.length) {
+            e.preventDefault();
+            e.stopPropagation();
+            closeCtxMenu();
+            renderCtxMenu(e, citems);
+            return;
+          }
         }
       }
     }
     const card = findCard(e);
-    if (!card) return showVideoPageUpMenu(e);
-    const info = extractCardInfo(card, true);
-    if (!info.up && !info.bvid) return;
+    const info = card ? extractCardInfo(card, true) : findVideoPageUp(e);
+    if (!info || !(info.up || info.uid || info.bvid)) return;
     e.preventDefault();
     e.stopPropagation();
-    closeCtxMenu();
     const items = [];
     const sel = selectedText();
-    if (sel) {
+    if (sel)
       items.push({
-        label: `🚫 屏蔽含「${sel}」关键词`,
-        act: () => {
-          addToList(CONFIG.block.keywords, sel);
-          toast(`已加入关键词：${sel}`);
-          refreshPanelIfOpen();
-        }
+        label: `屏蔽关键词「${sel}」`,
+        act: () => applyLocal([{ arr: CONFIG.block.keywords, value: sel }], "已加入关键词")
       });
-    }
-    if (info.up) {
-      const up = info.up;
+    if (card)
       items.push({
-        label: `🚫 屏蔽 UP「${up}」`,
+        label: "仅隐藏这张",
+        icon: "close",
         act: () => {
-          if (info.uid) addToList(CONFIG.block.uids, info.uid);
-          else addToList(CONFIG.block.upNames, up);
-          toast(`已屏蔽 UP：${up}`);
-          refreshPanelIfOpen();
-        }
-      });
-      items.push({
-        label: `⛔ 拉黑 UP「${up}」（同步账号黑名单）`,
-        act: () => {
-          confirmBlacklist(up).then((ok) => {
-            if (ok) blacklistUp(info, refreshPanelIfOpen, card);
+          const current2 = extractCardInfo(card, true);
+          if (!card.isConnected || current2.bvid !== info.bvid || current2.uid !== info.uid || "title" in info && current2.title !== info.title)
+            return toast("卡片已变化，请重新选择");
+          const undo = hideOnce(card, current2);
+          toast(CONFIG.reviewMode ? "仅标记这张卡片" : "已隐藏此卡片，未添加规则", "info", {
+            label: "撤销",
+            onClick: () => toast(undo() ? "已撤销本次操作" : "页面或规则已变化，请重新核对")
           });
         }
       });
+    if (info.bvid)
       items.push({
-        label: `⭐ 加入白名单（永不屏蔽此 UP）`,
-        act: () => {
-          addToList(CONFIG.allow.upNames, up);
-          toast(`已加入白名单：${up}`);
-          refreshPanelIfOpen();
-        }
+        label: "屏蔽此视频",
+        icon: "video",
+        act: () => videoAction(info, "video")
       });
+    if (info.up || info.uid) {
+      const who = info.up || "UID " + info.uid;
+      items.push(
+        { label: `本地屏蔽 UP 主「${who}」`, icon: "user", act: () => videoAction(info, "up") },
+        { label: "放行此 UP 主", icon: "check", act: () => videoAction(info, "allowUp") },
+        { label: "拉黑到 B 站账号…", danger: true, act: () => void blacklistUp(info, refreshPanelIfOpen) }
+      );
     }
-    if (info.bvid) {
-      const bvid = info.bvid;
-      items.push({
-        label: `🚫 屏蔽此视频（${bvid}）`,
-        act: () => {
-          addToList(CONFIG.block.bvids, bvid);
-          toast(`已屏蔽视频：${bvid}`);
-          refreshPanelIfOpen();
-        }
-      });
-    }
-    items.push({
-      label: "🙈 隐藏这一张",
-      act: () => {
-        card.setAttribute(PROCESSED, "1");
-        blockVideo(card, "手动", info);
-      }
-    });
-    items.push({ label: "⚙️ 打开设置面板", act: openPanel });
+    items.push({ label: "打开设置面板", icon: "sliders", act: openPanel });
     renderCtxMenu(e, items);
   }
   function renderCtxMenu(e, items) {
     const menu = document.createElement("div");
     menu.id = "bfb-ctxmenu";
     items.forEach((it) => {
-      const row = document.createElement("div");
+      const row = document.createElement("button");
       row.className = "bfb-ctx-item";
-      row.textContent = it.label;
+      row.innerHTML = glyph(it.icon || "ban");
+      row.append(it.label);
+      if (it.danger) row.classList.add("danger");
       row.onclick = () => {
         closeCtxMenu();
         it.act();
@@ -3398,338 +4323,114 @@
       menu.appendChild(row);
     });
     document.body.appendChild(menu);
-    menu.style.left = Math.min(e.clientX, window.innerWidth - 270) + "px";
-    menu.style.top = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 10) + "px";
+    menu.style.left = Math.max(6, Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 8)) + "px";
+    menu.style.top = Math.max(6, Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 10)) + "px";
     ctxMenuEl = menu;
+    menu.querySelector("button")?.focus({ preventScroll: true });
   }
 
   // src/ui/menu/hover.ts
-  var overlayHost = null;
-  var overlayRoot = null;
-  function getOverlayRoot() {
-    if (overlayRoot) return overlayRoot;
-    const host = document.createElement("div");
+  var host;
+  var bar;
+  var active = null;
+  var next = null;
+  var frame = 0;
+  function buildOverlay() {
+    host = document.createElement("div");
     host.id = "bfb-overlay-host";
-    host.style.cssText = "position:fixed;inset:0;z-index:100002;pointer-events:none;contain:layout style";
+    host.style.cssText = "position:fixed;inset:0;z-index:100002;pointer-events:none";
     const root = host.attachShadow({ mode: "open" });
-    const st = document.createElement("style");
-    st.textContent = ".blk{position:fixed;pointer-events:auto;background:rgba(251,114,153,.95);color:#fff;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.28);font-family:system-ui,Arial;user-select:none;display:none}.blk:hover{background:#fb7299}.hidev{position:fixed;pointer-events:auto;background:rgba(45,45,52,.92);color:#fff;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.28);font-family:system-ui,Arial;user-select:none;display:none}.hidev:hover{background:#2d2d34}";
-    root.appendChild(st);
-    (document.documentElement || document.body).appendChild(host);
-    overlayHost = host;
-    overlayRoot = root;
-    return root;
-  }
-  var hoverBtns = null;
-  var hoverCard = null;
-  function hoverInfo(card) {
-    return cachedCardInfo(card) || extractCardInfo(card);
-  }
-  function ensureHoverBtns() {
-    if (hoverBtns) return hoverBtns;
-    const root = getOverlayRoot();
-    const blk = document.createElement("div");
-    blk.className = "blk";
-    blk.textContent = "⛔ 拉黑";
-    blk.title = "拉黑该 UP（同步账号黑名单）";
-    blk.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const card = hoverCard;
-      if (!card) return;
-      const info = hoverInfo(card);
-      const label = info.up || info.bvid;
-      if (!label) {
-        toast("该卡片信息不足，无法拉黑");
-        return;
-      }
-      confirmBlacklist(label).then((ok) => {
-        if (!ok) return;
-        blacklistUp(info, refreshPanelIfOpen, card);
-        hideHoverBtn();
-      });
+    root.innerHTML = `<style>
+    section{position:fixed;pointer-events:auto;background:#20242bef;border:1px solid #ffffff38;color:white;
+      border-radius:12px;padding:4px;box-shadow:0 5px 20px #0002;font:13px system-ui}
+    section[hidden],div[hidden]{display:none}
+    button{font:inherit;cursor:pointer;color:inherit;border:0;background:none;padding:6px 9px;border-radius:8px}
+    button:hover,button:focus-visible{background:#ffffff25}
+    div button{display:block;width:100%;text-align:left}
+    .blk{color:#ffb8bc;border-top:1px solid #ffffff26;border-radius:0}
+  </style>
+  <section><button class="hidev">屏蔽此视频</button><button class="more" aria-label="更多操作" aria-expanded="false">•••</button>
+    <div hidden><button class="local">本地屏蔽 UP 主</button><button class="allow">放行 UP 主</button>
+    <button class="blk">拉黑到 B 站账号…</button></div></section>`;
+    document.documentElement.appendChild(host);
+    const box = root.querySelector("section");
+    const more = box.querySelector("div");
+    const toggle = box.querySelector("button.more");
+    box.onkeydown = (e) => {
+      if (e.key === "Escape") hideHoverBtn();
     };
-    root.appendChild(blk);
-    const hidev = document.createElement("div");
-    hidev.className = "hidev";
-    hidev.textContent = "🚫 不看这个";
-    hidev.title = "不再显示这个视频（按 BV 号屏蔽，刷新后仍隐藏，可在黑名单撤销）";
-    hidev.onclick = (e) => {
-      e.preventDefault();
+    box.onclick = (e) => {
       e.stopPropagation();
-      if (!hoverCard) return;
-      const info = hoverInfo(hoverCard);
-      const bvid = info.bvid;
-      if (!bvid) {
-        toast("该卡片没有 BV 号，无法按视频隐藏", "warn");
+      const btn = e.target;
+      if (!active?.isConnected || !CONFIG.enabled || !CONFIG.cardHoverBtn) return hideHoverBtn();
+      if (!(btn instanceof HTMLButtonElement)) return;
+      if (btn === toggle) {
+        more.hidden = !more.hidden;
+        toggle.setAttribute("aria-expanded", String(!more.hidden));
         return;
       }
-      if (addToList(CONFIG.block.bvids, bvid)) {
-        toast(`已隐藏这个视频：${info.title || bvid}`, "success", { label: "撤销", onClick: () => removeFromList(CONFIG.block.bvids, bvid) });
-      } else {
-        toast("该视频此前已隐藏");
-      }
-      refreshPanelIfOpen();
+      const info = extractCardInfo(active, true);
       hideHoverBtn();
+      if (btn.className === "blk") return void blacklistUp(info, refreshPanelIfOpen);
+      videoAction(info, btn.className === "hidev" ? "video" : btn.className === "allow" ? "allowUp" : "up");
     };
-    root.appendChild(hidev);
-    hoverBtns = { blk, hidev };
-    return hoverBtns;
+    return box;
   }
   function hideHoverBtn() {
-    if (hoverBtns) {
-      hoverBtns.blk.style.display = "none";
-      hoverBtns.hidev.style.display = "none";
+    next = active = null;
+    if (bar) {
+      bar.hidden = true;
+      bar.querySelector("div").hidden = true;
+      bar.querySelector(".more").setAttribute("aria-expanded", "false");
     }
-    hoverCard = null;
   }
-  function positionHoverBtn(card) {
-    const r = card.getBoundingClientRect();
-    if (r.width < 80 || r.height < 60) return hideHoverBtn();
-    const { blk, hidev } = ensureHoverBtns();
-    const left = Math.max(8, r.left + 8);
-    const top = Math.max(8, r.top + 8);
-    blk.style.left = left + "px";
-    blk.style.top = top + "px";
-    blk.style.display = "block";
-    hidev.style.left = left + "px";
-    hidev.style.top = top + 30 + "px";
-    hidev.style.display = "block";
-    hoverCard = card;
-  }
-  var pendingHover = null;
-  var hoverRaf = 0;
   function resolveHover() {
-    hoverRaf = 0;
-    const e = pendingHover;
-    pendingHover = null;
-    if (!e) return;
-    const card = findCard(e);
-    if (!card) hideHoverBtn();
-    else if (card !== hoverCard) positionHoverBtn(card);
+    frame = 0;
+    const card = next;
+    if (card === active) return;
+    hideHoverBtn();
+    if (!card?.isConnected || !CONFIG.enabled || !CONFIG.cardHoverBtn) return;
+    const rect = card.getBoundingClientRect();
+    if (rect.width < 80 || rect.height < 60) return;
+    active = card;
+    bar ||= buildOverlay();
+    bar.style.left = Math.max(8, Math.min(innerWidth - 164, rect.left + 8)) + "px";
+    bar.style.top = Math.max(8, Math.min(innerHeight - 168, rect.top + 8)) + "px";
+    bar.hidden = false;
   }
   function onCardHover(e) {
-    if (!CONFIG.enabled || !CONFIG.cardHoverBtn) return;
-    const t = elementOf(e.target);
-    if (t && t === overlayHost) return;
-    pendingHover = e;
-    if (hoverRaf) return;
-    hoverRaf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(resolveHover) : setTimeout(resolveHover, 16);
+    if (!CONFIG.enabled || !CONFIG.cardHoverBtn) return hideHoverBtn();
+    if (host && e.target === host) return;
+    next = findCard(e);
+    if (!frame && next !== active) frame = requestAnimationFrame(resolveHover);
   }
 
-  // src/ui/panel/ctx.ts
-  function q(root, sel) {
-    const el = root.querySelector(sel);
-    if (!el) throw new Error("[bfb] 面板模板缺少元素: " + sel);
-    return el;
-  }
-  var statsRefresh = null;
-  function setStatsRefresh(fn) {
-    statsRefresh = fn;
-  }
-  function runStatsRefresh() {
-    if (statsRefresh) statsRefresh();
-  }
-  function hasStatsRefresh() {
-    return !!statsRefresh;
-  }
-
-  // src/ui/panel.styles.ts
-  GM_addStyle(`
-    .bfb-gutter-fix > *{margin-right:0 !important}
-    .bfb-review{outline:2px solid #fb7299 !important;outline-offset:-2px;border-radius:8px;position:relative !important}
-    .bfb-tag{position:absolute;top:6px;left:6px;z-index:9;display:flex;align-items:center;gap:6px;background:rgba(251,114,153,.95);color:#fff;border-radius:8px;padding:3px 6px;font-size:11px;font-family:system-ui,Arial;box-shadow:0 2px 6px rgba(0,0,0,.25)}
-    .bfb-tag .rs{white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
-    .bfb-tag button{border:none;border-radius:6px;background:#fff;color:#1b7a3d;font-size:11px;padding:2px 6px;cursor:pointer;white-space:nowrap}
-    #bfb-badge{position:fixed;right:18px;bottom:18px;z-index:99999;background:#fb7299;color:#fff;border-radius:24px;padding:8px 14px;font-size:13px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.2);font-family:system-ui,Arial;user-select:none}
-    #bfb-badge.off{background:#999}
-    #bfb-badge.warn{background:#e67e22}
-    #bfb-ctxmenu{position:fixed;z-index:100002;background:#fff;border:1px solid #ffd5e2;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.22);overflow:hidden;min-width:210px;font-family:system-ui,Arial}
-    .bfb-ctx-item{padding:10px 14px;font-size:13px;color:#333;cursor:pointer;white-space:nowrap}
-    .bfb-ctx-item:hover{background:#fff0f5;color:#fb7299}
-    #bfb-toasts{position:fixed;right:18px;bottom:70px;z-index:100001;display:flex;flex-direction:column}
-    .bfb-toast{background:#fff;color:#222;border-radius:12px;padding:12px 14px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.18);max-width:320px;font-family:system-ui,Arial;border:1px solid #ffd5e2;margin-top:8px;display:flex;align-items:center;gap:10px;cursor:pointer}
-    .bfb-toast .bfb-toast-msg{flex:1;min-width:0}
-    .bfb-toast-act{flex:0 0 auto;border:none;border-radius:7px;background:#fb7299;color:#fff;font-size:12px;font-weight:600;padding:5px 12px;cursor:pointer}
-    .bfb-toast-act:hover{background:#e85d88}
-    .bfb-toast.success{border-left:4px solid #1b7a3d}
-    .bfb-toast.warn{border-left:4px solid #e67e22}
-    .bfb-toast.error{border-left:4px solid #e74c3c}
-    .bfb-modal-back{position:fixed;inset:0;z-index:100003;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;font-family:system-ui,Arial;padding:16px}
-    .bfb-modal{background:#fff;border-radius:14px;max-width:400px;width:88vw;box-shadow:0 12px 44px rgba(0,0,0,.32);overflow:hidden;animation:bfb-modal-in .14s ease-out}
-    @keyframes bfb-modal-in{from{transform:scale(.95);opacity:.4}to{transform:scale(1);opacity:1}}
-    .bfb-modal-title{padding:13px 16px;font-size:15px;font-weight:600;color:#fff;background:#fb7299}
-    .bfb-modal.danger .bfb-modal-title{background:#e74c3c}
-    .bfb-modal-msg{padding:14px 16px;font-size:13px;line-height:1.65;color:#333;white-space:pre-line;max-height:54vh;overflow:auto}
-    .bfb-modal-btns{display:flex;gap:8px;justify-content:flex-end;padding:0 16px 14px}
-    .bfb-modal-btn{border:none;border-radius:8px;padding:8px 18px;font-size:13px;cursor:pointer;background:#fb7299;color:#fff}
-    .bfb-modal-btn.ghost{background:#f0f0f0;color:#444}
-    .bfb-modal-btn.danger{background:#e74c3c}
-    .bfb-modal-btn:focus-visible{outline:2px solid #222;outline-offset:2px}
-    .bfb-modal-input{display:block;width:calc(100% - 32px);margin:0 16px 12px;padding:8px 10px;border:1px solid #ddd;border-radius:8px;font-size:13px;box-sizing:border-box;background:#fff;color:#222}
-    .bfb-modal-input:focus{outline:none;border-color:#fb7299;box-shadow:0 0 0 2px rgba(251,114,153,.18)}
-    #bfb-panel .bfb-sub-row{border:1px solid #eee;border-radius:8px;padding:8px;margin-top:6px;background:#fafafa}
-    #bfb-panel .bfb-sub-url{font-size:11px;color:#6e6e6e;word-break:break-all;margin-top:4px}
-    #bfb-panel .bfb-sub-status{font-size:11px;color:#6e6e6e;margin-top:4px}
-    #bfb-panel .bfb-listta{width:100%;box-sizing:border-box;resize:vertical;font-family:monospace;font-size:12px;padding:6px;border:1px solid #ddd;border-radius:6px;background:#fff;color:#222}
-    #bfb-panel{position:fixed;top:0;right:0;width:400px;max-width:94vw;height:100vh;z-index:100000;background:#fff;box-shadow:-4px 0 24px rgba(0,0,0,.2);overflow:auto;overscroll-behavior:contain;font-family:system-ui,Arial;transform:translateX(100%);transition:transform .25s}
-    #bfb-panel.open{transform:translateX(0)}
-    #bfb-panel h2{margin:0;padding:14px 16px;background:#fb7299;color:#fff;font-size:16px;position:sticky;top:0;display:flex;justify-content:space-between;align-items:center;z-index:2}
-    #bfb-panel h2 .x{cursor:pointer}
-    #bfb-panel .sec{padding:13px 16px;border-bottom:1px solid #f0f0f0}
-    #bfb-panel .sec.allow{background:#f3fbf4}
-    #bfb-panel label{font-size:13px;color:#444;display:block;margin-bottom:6px;font-weight:600}
-    #bfb-panel .addrow{display:flex;gap:6px}
-    #bfb-panel .addrow input{flex:1;min-width:0;padding:6px 8px;border:1px solid #ddd;border-radius:8px;font-size:13px}
-    #bfb-panel .addrow button{background:#fb7299;color:#fff;border:none;border-radius:8px;padding:0 14px;cursor:pointer;font-size:13px;white-space:nowrap}
-    #bfb-panel .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-    #bfb-panel .chip{display:inline-flex;align-items:center;gap:6px;background:#fff0f5;color:#c2185b;border:1px solid #ffd5e2;border-radius:14px;padding:3px 10px;font-size:12px}
-    #bfb-panel .sec.allow .chip{background:#eafaef;color:#1b7a3d;border-color:#c6ecd0}
-    #bfb-panel .chip b{cursor:pointer;font-weight:700;opacity:.6}
-    /* 停用态：留在名单里但不生效。删除线 + 去色，一眼能看出「它在这儿，只是没在干活」 */
-    #bfb-panel .chip.off{background:#f2f2f4;color:#8a8a8a;border-color:#e0e0e4;text-decoration:line-through}
-    #bfb-panel .sec.allow .chip.off{background:#f2f2f4;color:#8a8a8a;border-color:#e0e0e4}
-    #bfb-panel .chip .chip-toggle{text-decoration:none;font-size:10px}
-    #bfb-panel .chip b:hover{opacity:1}
-    #bfb-panel .bfb-finder{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid #f0f0f0}
-    #bfb-panel .bfb-finder input{flex:1;min-width:0;padding:7px 11px;border:1px solid #e3e3e6;border-radius:9px;font-size:12px;outline:none}
-    #bfb-panel .bfb-finder input:focus{border-color:#fb7299}
-    #bfb-panel .bfb-finder button{flex:none;padding:6px 10px;border:1px solid #e3e3e6;border-radius:9px;background:#fafafa;color:#6e6e6e;cursor:pointer;font-size:12px}
-    #bfb-panel .bfb-finder .fst{flex:none;font-size:11px;color:#8a8a8a;text-align:right}
-    #bfb-panel .numgrid{width:100%;border-collapse:collapse;margin-top:6px}
-    #bfb-panel .numgrid th{font-size:11px;font-weight:500;color:#8a8a8a;text-align:left;padding:0 0 4px}
-    #bfb-panel .numgrid td{padding:3px 0;font-size:12px;vertical-align:middle}
-    #bfb-panel .numgrid td:first-child{width:4.5em;color:#444}
-    #bfb-panel .numgrid input{width:76px;padding:5px 8px;border:1px solid #e3e3e6;border-radius:7px;font-size:12px}
-    #bfb-panel .numgrid input:focus{outline:none;border-color:#fb7299}
-    #bfb-panel .numgrid .u{margin-left:5px;color:#8a8a8a;font-size:11px}
-    #bfb-panel .empty{font-size:11px;color:#767676;margin-top:6px}
-    #bfb-panel .hint code{background:rgba(0,0,0,.06);border-radius:4px;padding:1px 5px;font-family:ui-monospace,Consolas,monospace;font-size:11px}
-    #bfb-panel input[type=number]{width:80px;padding:4px 6px;border:1px solid #ddd;border-radius:6px}
-    #bfb-panel .hint{font-size:11px;color:#6e6e6e;margin-top:7px;line-height:1.7}
-    #bfb-panel .toolbar{display:flex;gap:8px;flex-wrap:wrap}
-    #bfb-panel button.act{background:#fb7299;color:#fff;border:none;border-radius:8px;padding:8px 12px;cursor:pointer;font-size:13px}
-    #bfb-panel button.ghost{background:#f3f3f3;color:#333}
-    #bfb-panel .switch{display:flex;align-items:center;gap:8px;font-size:13px;color:#333;font-weight:600;margin-top:9px;line-height:1.5}
-    #bfb-panel .stat{font-size:12px;color:#6e6e6e}
-    #bfb-panel a.manage{color:#fb7299;font-size:12px}
-    #bfb-panel .sec.api{background:#f5f3ff}
-    /* —— 交互美化 —— */
-    #bfb-panel h2{background:linear-gradient(135deg,#fb7299,#ff9bb6)}
-    #bfb-panel .switch input[type=checkbox]{appearance:none;-webkit-appearance:none;width:38px;height:22px;border-radius:22px;background:#d4d4d8;position:relative;cursor:pointer;transition:.2s;flex:0 0 auto;margin:0}
-    #bfb-panel .switch input[type=checkbox]:checked{background:#fb7299}
-    #bfb-panel .switch input[type=checkbox]::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.3)}
-    #bfb-panel .switch input[type=checkbox]:checked::after{transform:translateX(16px)}
-    #bfb-panel .sec{transition:background .15s}
-    #bfb-panel .addrow input:focus,#bfb-panel input[type=number]:focus{outline:none;border-color:#fb7299;box-shadow:0 0 0 2px rgba(251,114,153,.18)}
-    /* —— 键盘焦点环（仅键盘导航时出现，鼠标点击不显示）—— */
-    #bfb-panel button:focus-visible,#bfb-panel .tab:focus-visible,#bfb-panel .chip b:focus-visible,#bfb-panel .x:focus-visible,#bfb-panel a:focus-visible,#bfb-panel .switch input:focus-visible,.bfb-toast-act:focus-visible{outline:2px solid #fb7299;outline-offset:2px;border-radius:6px}
-    #bfb-panel:focus{outline:none}
-    #bfb-panel button.act:active,#bfb-panel .addrow button:active{transform:translateY(1px)}
-    #bfb-panel::-webkit-scrollbar{width:10px}
-    #bfb-panel::-webkit-scrollbar-thumb{background:#f0c2d2;border-radius:8px;border:2px solid #fff}
-    #bfb-panel::-webkit-scrollbar-thumb:hover{background:#fb7299}
-    #bfb-panel .chip{transition:transform .1s}
-    #bfb-panel .chip:hover{transform:translateY(-1px)}
-    #bfb-panel .field-head{cursor:pointer;user-select:none;display:flex;align-items:center;gap:6px;margin-bottom:0;padding:4px 6px;margin-left:-6px;margin-right:-6px;border-radius:8px;transition:background .12s}
-    #bfb-panel .field-head:hover{background:#fff0f5}
-    #bfb-panel .field-head .caret{color:#fb7299;font-size:14px;width:14px;flex:0 0 auto;transition:transform .12s}
-    #bfb-panel .chip-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-    #bfb-panel .chip-search{display:none;gap:6px;margin-top:8px;align-items:center}
-    #bfb-panel .chip-search input{flex:1;min-width:0;padding:5px 8px;border:1px solid #e3e3e3;border-radius:8px;font-size:12px;background:#fafafa}
-    #bfb-panel .chip-search input:focus{outline:none;border-color:#fb7299;background:#fff;box-shadow:0 0 0 2px rgba(251,114,153,.18)}
-    #bfb-panel .chip-search-x{border:none;background:transparent;color:#999;cursor:pointer;font-size:12px;padding:2px 4px}
-    #bfb-panel .chip-search-x:hover{color:#fb7299}
-    #bfb-panel .chip-act{border:1px solid #ffd5e2;background:#fff;color:#fb7299;border-radius:8px;padding:3px 10px;font-size:12px;cursor:pointer}
-    #bfb-panel .chip-act:hover{background:#fff0f5}
-    #bfb-panel .chip-act.primary{background:#fb7299;color:#fff;border-color:#fb7299}
-    #bfb-panel .chip.sel{outline:2px solid #fb7299;outline-offset:1px;background:#ffd9e6}
-    #bfb-panel .sec.allow .chip.sel{outline-color:#1b7a3d;background:#cdeed6}
-    #bfb-panel .log-row{display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid rgba(128,128,128,.12)}
-    #bfb-panel .log-tx{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    #bfb-panel .log-rs{color:#fb7299;margin-right:2px}
-    #bfb-panel .log-link{color:inherit;text-decoration:none}
-    #bfb-panel .log-link:hover{color:#fb7299;text-decoration:underline}
-    #bfb-panel .log-src{flex:0 0 auto;font-size:10px;border-radius:5px;padding:0 4px;margin-right:4px;color:#fff}
-    #bfb-panel .log-src.net{background:#27ae60}
-    #bfb-panel .log-src.dom{background:#e67e22}
-    #bfb-panel .log-blk{flex:0 0 auto;border:1px solid #ffd5e2;background:#fff;color:#fb7299;border-radius:7px;padding:2px 8px;font-size:11px;cursor:pointer}
-    #bfb-panel .log-blk:hover{background:#fb7299;color:#fff}
-    #bfb-panel .log-blk[disabled]{opacity:.6;cursor:default}
-    #bfb-panel .log-undo{flex:0 0 auto;border:1px solid #c6ecd0;background:#fff;color:#1b7a3d;border-radius:7px;padding:2px 8px;font-size:11px;cursor:pointer}
-    #bfb-panel .log-undo:hover{background:#1b7a3d;color:#fff}
-    #bfb-panel .log-undo[disabled]{opacity:.6;cursor:default}
-    #bfb-panel .log-pass{flex:0 0 auto;border:1px solid #c6ecd0;background:#fff;color:#1b7a3d;border-radius:7px;padding:2px 8px;font-size:11px;cursor:pointer;margin-right:6px}
-    #bfb-panel .log-pass:hover{background:#1b7a3d;color:#fff}
-    #bfb-panel .field-head .lt{flex:1}
-    #bfb-panel .field-head .cnt{background:#fb7299;color:#fff;border-radius:10px;font-size:11px;padding:0 7px;min-width:18px;text-align:center;font-weight:700}
-    #bfb-panel .field-head .cnt:empty{display:none}
-    #bfb-panel .field-body{margin-top:8px}
-    #bfb-panel .field .chips{max-height:132px;overflow-y:auto;overscroll-behavior:contain;background:#fafafa;border:1px solid #eee;border-radius:10px;padding:8px;margin-top:8px}
-    #bfb-panel .field .chips:empty{display:none}
-    #bfb-panel .field .chips::-webkit-scrollbar{width:8px}
-    #bfb-panel .field .chips::-webkit-scrollbar-thumb{background:#f0c2d2;border-radius:8px}
-    #bfb-panel .field .chips::-webkit-scrollbar-thumb:hover{background:#fb7299}
-    #bfb-panel .chip.uidchip::before{content:"账号";font-size:9px;background:#6b4dff;color:#fff;border-radius:5px;padding:0 4px;margin-right:2px}
-    #bfb-panel .chip.group{background:#ede9fe;color:#5b21b6;border-color:#ddd6fe}
-    /* —— 分组 Tab —— */
-    #bfb-panel .tabs{position:sticky;top:48px;z-index:2;display:flex;flex-wrap:wrap;justify-content:center;gap:6px;padding:10px 12px;background:#fff;border-bottom:1px solid #f0f0f0;overscroll-behavior:contain}
-    #bfb-panel .tab{flex:0 0 auto;padding:6px 13px;border-radius:16px;background:#f3f3f3;color:#666;font-size:13px;cursor:pointer;border:none;white-space:nowrap;font-weight:600;transition:.15s}
-    #bfb-panel .tab:hover{background:#ffe3ec;color:#fb7299}
-    #bfb-panel .tab.active{background:linear-gradient(135deg,#fb7299,#ff9bb6);color:#fff;box-shadow:0 2px 8px rgba(251,114,153,.35)}
-    #bfb-panel .bfb-group{display:none}
-    #bfb-panel .bfb-group.active{display:block;animation:bfb-fade .18s ease}
-    @keyframes bfb-fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-    #bfb-panel .grp-tip{padding:8px 16px;font-size:11px;color:#6e6e6e;background:#fafafa;border-bottom:1px solid #f0f0f0}
-    /* —— 暗色模式（跟随系统 prefers-color-scheme）：仅覆盖自有 UI 表面，品牌粉与语义色保留 —— */
-    @media (prefers-color-scheme: dark){
-      #bfb-panel,.bfb-toast,.bfb-modal,#bfb-ctxmenu{background:#1c1c20;color:#e6e6e9}
-      #bfb-panel .sec{border-bottom-color:#2c2c32}
-      #bfb-panel .sec.allow{background:rgba(39,174,96,.08)}
-      #bfb-panel .sec.api{background:rgba(124,92,255,.1)}
-      #bfb-panel label{color:#cfcfd6}
-      #bfb-panel .switch,#bfb-panel button.ghost{color:#d0d0d6}
-      #bfb-panel .hint,#bfb-panel .stat,#bfb-panel .grp-tip{color:#8a8a92}
-      #bfb-panel .grp-tip{background:#232328;border-bottom-color:#2c2c32}
-      #bfb-panel .bfb-sub-row{background:#232328;border-color:#34343a}
-      #bfb-panel .bfb-sub-url,#bfb-panel .bfb-sub-status{color:#9a9aa2}
-      #bfb-panel .bfb-listta{background:#26262b;color:#e6e6e9;border-color:#44444c}
-      .bfb-modal-input{background:#26262b;color:#e6e6e9;border-color:#44444c}
-      #bfb-panel .empty{color:#9a9aa2}
-      #bfb-panel .addrow input,#bfb-panel input[type=number]{background:#26262b;border-color:#44444c;color:#e6e6e9}
-      #bfb-panel .chip-search input{background:#232328;border-color:#3a3a42;color:#e6e6e9}
-      #bfb-panel .chip-search input:focus{background:#26262b}
-      #bfb-panel button.ghost{background:#2e2e34}
-      #bfb-panel .switch input[type=checkbox]{background:#45454d}
-      #bfb-panel .chip{background:rgba(251,114,153,.16);color:#ff9ebc;border-color:rgba(251,114,153,.35)}
-      #bfb-panel .sec.allow .chip{background:rgba(39,174,96,.16);color:#6ee7a0;border-color:rgba(39,174,96,.35)}
-      #bfb-panel .chip.group{background:rgba(124,92,255,.18);color:#c4b5fd;border-color:rgba(124,92,255,.4)}
-      #bfb-panel .chip.off{background:rgba(255,255,255,.07);color:#8b8b93;border-color:rgba(255,255,255,.14)}
-      #bfb-panel .sec.allow .chip.off{background:rgba(255,255,255,.07);color:#8b8b93;border-color:rgba(255,255,255,.14)}
-      #bfb-panel .hint code{background:rgba(255,255,255,.12)}
-      #bfb-panel .bfb-finder{border-bottom-color:#2c2c32}
-      #bfb-panel .bfb-finder input,#bfb-panel .bfb-finder button{background:#2e2e34;border-color:#45454d;color:#e8e8ea}
-      #bfb-panel .numgrid input{background:#2e2e34;border-color:#45454d;color:#e8e8ea}
-      #bfb-panel .numgrid td:first-child{color:#c8c8cc}
-      #bfb-panel .chip.sel{background:rgba(251,114,153,.3)}
-      #bfb-panel .sec.allow .chip.sel{background:rgba(39,174,96,.3)}
-      #bfb-panel .field .chips{background:#232328;border-color:#34343a}
-      #bfb-panel .chip-act,#bfb-panel .log-blk,#bfb-panel .log-pass,#bfb-panel .log-undo{background:#1c1c20}
-      #bfb-panel .field-head:hover,#bfb-panel .chip-act:hover{background:rgba(251,114,153,.14)}
-      #bfb-panel .tabs{background:#1c1c20;border-bottom-color:#2c2c32}
-      #bfb-panel .tab{background:#2e2e34;color:#a8a8b0}
-      #bfb-panel .tab:hover{background:rgba(251,114,153,.18)}
-      #bfb-panel::-webkit-scrollbar-thumb{border-color:#1c1c20}
-      .bfb-toast{border-color:#38383f}
-      .bfb-modal-msg{color:#d8d8de}
-      .bfb-modal-btn.ghost{background:#2e2e34;color:#d0d0d6}
-      .bfb-ctx-item{color:#d8d8de}
-      .bfb-ctx-item:hover{background:rgba(251,114,153,.16)}
+  // src/ui/listfilter.ts
+  function makeMatcher(query) {
+    const q2 = (query || "").trim();
+    if (!q2) return null;
+    if (q2.length > 2 && q2.startsWith("/") && q2.endsWith("/")) {
+      try {
+        const re = new RegExp(q2.slice(1, -1), "i");
+        return (t) => re.test(t);
+      } catch (e) {
+      }
     }
-  `);
+    const lc2 = q2.toLowerCase();
+    return (t) => t.toLowerCase().indexOf(lc2) >= 0;
+  }
+  function filterBy(items, query, textsOf) {
+    const m = makeMatcher(query);
+    if (!m) return items;
+    return items.filter((it) => textsOf(it).some((t) => !!t && m(t)));
+  }
 
   // src/ui/field/models.ts
   var nameBudget = 0;
+  function showAdded(added, total) {
+    if (total === 1) toast(added ? "已添加规则" : "规则已存在");
+    else toast(`新增 ${added} 条，跳过 ${total - added} 条`);
+  }
   function resetNameBudget() {
     nameBudget = NAME_RESOLVE_MAX;
   }
@@ -3754,21 +4455,20 @@
         if (groupMode) {
           const parts2 = raw.split(/[+,，、\s]+/).map((s) => s.trim()).filter(Boolean);
           if (parts2.length < 2) {
-            toast("组合标签至少要 2 个，如：原神 鸣潮");
+            toast("请至少输入两个标签，例如「旅行 摄影」");
             return false;
           }
           if (addToList(arr, parts2.join("+"))) {
-            toast(`已添加组合：${parts2.join(" & ")}`);
+            toast(`已添加组合标签 · ${parts2.join("、")}`);
             return true;
           }
-          toast("该组合已存在");
+          toast("该规则已存在");
           return false;
         }
         const parts = splitRuleInput(raw);
         if (!parts.length) return false;
         const added = addEntries(parts.map((v) => ({ arr, value: v })));
-        if (added) toast(`已添加 ${added} 条${parts.length > added ? `（${parts.length - added} 条已存在）` : ""}`);
-        else toast("均已存在，未重复添加");
+        showAdded(added, parts.length);
         return true;
       },
       decorate: (entry, chip, txt) => {
@@ -3781,6 +4481,7 @@
   }
   function upModel(names, uids, namePath, uidPath) {
     return {
+      people: "mixed",
       count: () => names.length + uids.length,
       entries: () => names.map((v) => ({ key: "n:" + v, value: v, arr: names, uid: false, path: namePath })).concat(uids.map((v) => ({ key: "u:" + v, value: v, arr: uids, uid: true, path: uidPath }))),
       clear: () => {
@@ -3790,7 +4491,7 @@
         const parts = splitRuleInput(raw);
         if (!parts.length) return false;
         const added = addEntries(parts.map((v) => ({ arr: /^\d+$/.test(v) ? uids : names, value: v })));
-        toast(added ? `已添加 ${added} 条` : "均已存在，未重复添加");
+        showAdded(added, parts.length);
         return true;
       },
       // UID 条目按数字和解析出的 UP 名都能搜到——用户记得住的是名字，不是一串数字。
@@ -3801,10 +4502,9 @@
           return;
         }
         const nm = CONFIG.uidNames[String(entry.value)];
-        txt.textContent = nm || entry.value;
-        chip.classList.add("uidchip");
-        chip.title = "UID " + entry.value + (nm ? "" : nameBudget > 0 ? "（正在解析名称…）" : "（名单过长，本次未解析名称）");
-        if (!nm && nameBudget > 0) {
+        txt.textContent = nm || "UID " + entry.value;
+        chip.title = "UID " + entry.value + (nm || !CONFIG.apiFilters ? "" : nameBudget > 0 ? " · 正在查询名称" : " · 暂未查询名称");
+        if (!nm && CONFIG.apiFilters && nameBudget > 0) {
           nameBudget--;
           fetchCard(entry.value, (d) => {
             const name = d && d.card && d.card.name;
@@ -3817,303 +4517,897 @@
       }
     };
   }
-
-  // src/ui/listfilter.ts
-  function makeMatcher(query) {
-    const q2 = (query || "").trim();
-    if (!q2) return null;
-    if (q2.length > 2 && q2.startsWith("/") && q2.endsWith("/")) {
-      try {
-        const re = new RegExp(q2.slice(1, -1), "i");
-        return (t) => re.test(t);
-      } catch (e) {
+  function personModel(arr, path, uid) {
+    return {
+      ...chipModel(arr, false, path),
+      people: uid ? "uid" : "name",
+      texts: (entry) => uid ? [String(entry.value), CONFIG.uidNames[entry.value] || ""] : [String(entry.value)],
+      decorate: (entry, chip, txt) => {
+        txt.textContent = uid ? CONFIG.uidNames[entry.value] || "UID " + entry.value : entry.value;
+        if (uid) chip.title = "UID " + entry.value;
       }
-    }
-    const lc2 = q2.toLowerCase();
-    return (t) => t.toLowerCase().indexOf(lc2) >= 0;
+    };
   }
-  function filterBy(items, query, textsOf) {
-    const m = makeMatcher(query);
-    if (!m) return items;
-    return items.filter((it) => textsOf(it).some((t) => !!t && m(t)));
+
+  // src/ui/field/actions.ts
+  function chooseAction(anchor, label, detail, off, removable) {
+    return baseModal({ title: label, anchor }, (box, submit, cancel) => {
+      let result = null;
+      const close = document.createElement("button");
+      close.className = "chip-close";
+      close.innerHTML = glyph("close");
+      close.setAttribute("aria-label", "关闭");
+      close.onclick = cancel;
+      box.append(close);
+      if (detail && detail !== label) {
+        const sub = document.createElement("div");
+        sub.className = "chip-detail";
+        sub.textContent = detail;
+        box.append(sub);
+      }
+      const action = (key, text, icon) => {
+        const b = document.createElement("button");
+        b.className = "chip-" + key;
+        b.innerHTML = glyph(icon);
+        b.append(text);
+        b.onclick = () => {
+          result = key;
+          submit();
+        };
+        box.append(b);
+      };
+      if (off !== void 0) action("toggle", off ? "重新启用" : "停用", off ? "play" : "pause");
+      if (removable) action("remove", "删除", "trash");
+      return { focus: close, value: () => result };
+    });
   }
 
   // src/ui/field/list.ts
-  var SYNTAX_CHEATSHEET = "<b>规则语法速查</b><br>· <code>原神</code> —— 普通词，<b>包含</b>即命中，忽略大小写与全角半角<br>· <code>/震惊.*竟然/</code> —— 以 <code>/</code> 包裹为<b>正则</b>，可加 <code>/…/i</code> 等标志<br>· <code>title:原神</code> / <code>up:营销号</code> / <code>part:资讯</code> —— 只匹配 标题 / UP 名 / 分区（不写前缀 = 三者都匹配）<br>· <code>原神 鸣潮</code> —— 仅「组合标签」字段：<b>同时</b>含这一组全部标签才屏蔽<br>· 一次可粘贴多条，用<b>换行</b>或<b>逗号</b>分隔；以 <code>/</code> 开头的行整行保留，不会被逗号拆断<br>· 拿不准就用「工具 → 🧪 正则测试器」先试，它会告诉你会不会被引擎拒收";
   var collapseState = {};
-  function renderListField(host, o) {
-    const model = o.model;
-    const el = (t, c) => {
-      const e = document.createElement(t);
-      if (c) e.className = c;
-      return e;
-    };
-    const sec = el("div", "sec field" + (o.isAllow ? " allow" : ""));
-    const lab = el("label", "field-head");
-    const collapsed = !!collapseState[o.label];
+  var fieldMatches = /* @__PURE__ */ new WeakMap();
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+  function renderListField(host2, o) {
+    const { model, subscription } = o;
+    const sec = el("div", (subscription ? "sub-field" : "sec field") + (o.isAllow ? " allow" : ""));
+    if (o.fieldKey) sec.dataset.field = o.fieldKey;
+    const texts = (entry) => model.texts ? model.texts(entry) : [String(entry.value)];
+    fieldMatches.set(sec, (query) => model.entries().some((entry) => texts(entry).some((v) => v.toLowerCase().includes(query))));
+    const lab = el("button", "field-head");
+    const sectionKey = host2.dataset.tab + ":" + o.label;
     const caret = el("span", "caret");
-    caret.textContent = collapsed ? "▸" : "▾";
-    const lt = el("span", "lt");
-    lt.textContent = o.label;
+    caret.innerHTML = glyph("arrow");
     const cnt = el("span", "cnt");
-    cnt.textContent = String(model.count() || "");
-    lab.append(caret, " ", lt, " ", cnt);
-    sec.appendChild(lab);
+    lab.append(caret, el("span", "lt", o.label), cnt);
     const body = el("div", "field-body");
-    body.style.display = collapsed ? "none" : "block";
-    sec.appendChild(body);
+    sec.append(lab, body);
+    const expand = (open) => {
+      body.hidden = !open;
+      lab.setAttribute("aria-expanded", String(open));
+    };
+    expand(subscription || !collapseState[sectionKey]);
     lab.onclick = () => {
-      const now = body.style.display === "none";
-      body.style.display = now ? "block" : "none";
-      collapseState[o.label] = !now;
-      caret.textContent = now ? "▾" : "▸";
+      expand(!!body.hidden);
+      if (!subscription) collapseState[sectionKey] = !!body.hidden;
     };
-    const addrow = el("div", "addrow");
-    const input = document.createElement("input");
-    input.type = "text";
-    input.placeholder = o.placeholder || "输入后点添加";
-    if (o.inputTitle) input.title = o.inputTitle;
-    const btn = document.createElement("button");
-    btn.textContent = "添加";
-    const help = document.createElement("button");
-    help.type = "button";
-    help.className = "chip-search-x";
-    help.textContent = "?";
-    help.title = "规则语法速查";
-    addrow.appendChild(input);
-    addrow.appendChild(btn);
-    addrow.appendChild(help);
-    body.appendChild(addrow);
-    const cheat = el("div", "hint");
-    cheat.style.display = "none";
-    cheat.innerHTML = SYNTAX_CHEATSHEET;
-    help.onclick = () => cheat.style.display = cheat.style.display === "none" ? "block" : "none";
-    body.appendChild(cheat);
-    if (o.hint) {
-      const h = el("div", "hint");
-      h.style.marginTop = "6px";
-      h.textContent = o.hint;
-      body.appendChild(h);
-    }
-    const search = el("div", "chip-search");
-    const sInput = document.createElement("input");
-    sInput.type = "text";
-    sInput.placeholder = "搜索本列表（支持 /正则/）";
-    const sClear = el("button", "chip-search-x");
-    sClear.textContent = "✕";
-    sClear.title = "清除搜索";
-    search.appendChild(sInput);
-    search.appendChild(sClear);
-    body.appendChild(search);
-    const bar = el("div", "chip-bar");
-    body.appendChild(bar);
-    const chips = el("div", "chips");
-    body.appendChild(chips);
-    let manage = false;
-    let query = "";
-    const selected = /* @__PURE__ */ new Set();
-    let visCache = null;
-    const visible = () => {
-      if (!visCache) visCache = filterBy(model.entries(), query, (e) => model.texts ? model.texts(e) : [String(e.value)]);
-      return visCache;
-    };
-    const invalidateVis = () => visCache = null;
-    const filtering = () => !!query.trim();
-    const renderBar = () => {
-      bar.innerHTML = "";
-      if (!model.count()) {
-        manage = false;
-        return;
-      }
-      const mk = (text, fn, primary) => {
-        const b = el("button", "chip-act" + (primary ? " primary" : ""));
-        b.textContent = text;
-        b.onclick = fn;
-        bar.appendChild(b);
+    if (!subscription) {
+      const row = el("div", "addrow");
+      const input = el("textarea", "rule-input");
+      input.rows = 1;
+      input.placeholder = o.placeholder || "输入后点添加";
+      input.setAttribute("aria-label", "添加" + o.label);
+      if (o.inputTitle) input.title = o.inputTitle;
+      const add = el("button", "", "添加");
+      row.append(input, add);
+      body.append(row);
+      if (o.hint) body.append(el("div", "hint", o.hint));
+      const resize = () => {
+        input.rows = Math.min(4, input.value.split("\n").length);
       };
-      if (!manage) {
-        mk("批量管理", () => {
-          manage = true;
-          selected.clear();
-          renderChips();
-        });
-        return;
-      }
-      mk(filtering() ? "全选匹配" : "全选", () => {
-        visible().forEach((e) => selected.add(e.key));
-        syncSelection();
-      });
-      mk("反选", () => {
-        visible().forEach((e) => selected.has(e.key) ? selected.delete(e.key) : selected.add(e.key));
-        syncSelection();
-      });
-      mk(`删除所选(${selected.size})`, () => {
-        if (!selected.size) {
-          toast("未勾选任何项");
-          return;
-        }
-        const byKey = {};
-        model.entries().forEach((e) => byKey[e.key] = e);
-        const n = removeEntries([...selected].map((k) => byKey[k]).filter(Boolean));
-        selected.clear();
+      input.oninput = resize;
+      add.onclick = () => {
+        if (!model.add(input.value)) return;
+        input.value = "";
+        resize();
+        resetFilter();
         renderChips();
-        toast(`已删除 ${n} 条`);
-      }, true);
-      const vis = visible();
-      mk(filtering() ? `删除匹配(${vis.length})` : "清空", () => {
-        if (!model.count()) return;
-        if (filtering()) {
-          if (!vis.length) return;
-          confirmModal(`确定删除匹配「${query.trim()}」的 ${vis.length} 条？此操作不可撤销（其余 ${model.count() - vis.length} 条保留）。`, { title: "删除匹配项", okText: "删除", danger: true }).then((ok) => {
-            if (!ok) return;
-            removeEntries(vis);
-            selected.clear();
-            renderChips();
-            toast(`已删除 ${vis.length} 条`);
-          });
-          return;
+      };
+      input.onkeydown = (e) => {
+        if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
+          e.preventDefault();
+          add.click();
         }
-        confirmModal(`确定清空该列表全部 ${model.count()} 条？此操作不可撤销。`, { title: "清空列表", okText: "清空", danger: true }).then((ok) => {
-          if (!ok) return;
-          model.clear();
-          selected.clear();
-          renderChips();
-        });
-      });
-      mk("完成", () => {
-        manage = false;
-        selected.clear();
-        renderChips();
-      });
+      };
+    }
+    const tools = el("div", "chip-tools");
+    const search = el("div", "chip-search");
+    search.innerHTML = glyph("search");
+    const sInput = el("input", "");
+    sInput.type = subscription ? "search" : "text";
+    sInput.setAttribute("aria-label", "搜索" + o.label);
+    const scope = model.people === "name" ? "名称" : model.people ? "名称或 UID" : "本列表";
+    sInput.placeholder = `搜索${scope}，支持 /正则/`;
+    const clear = el("button", "chip-search-x");
+    clear.innerHTML = glyph("close");
+    clear.setAttribute("aria-label", "清除搜索");
+    search.append(sInput, clear);
+    const manageBtn = el("button", "chip-manage");
+    tools.append(search);
+    if (!subscription) tools.append(manageBtn);
+    const bar2 = el("div", "chip-bar");
+    const chips = el("div", "chips" + (model.people ? " people" : ""));
+    body.append(tools);
+    if (!subscription) body.append(bar2);
+    body.append(chips);
+    let manage = false;
+    const selected = /* @__PURE__ */ new Set();
+    let visible = [];
+    const resetFilter = () => {
+      sInput.value = "";
+      selected.clear();
+      chips.scrollTop = 0;
     };
-    const syncSelection = () => {
-      const nodes = chips.querySelectorAll(".chip");
-      let i = 0;
-      for (const e of visible().slice(0, CHIP_RENDER_MAX)) {
-        const node = nodes[i++];
-        if (node) node.classList.toggle("sel", selected.has(e.key));
-      }
-      renderBar();
+    sInput.oninput = () => {
+      selected.clear();
+      chips.scrollTop = 0;
+      renderChips();
     };
-    const renderChips = () => {
-      invalidateVis();
-      chips.innerHTML = "";
-      const total = model.count();
-      const list = visible();
-      cnt.textContent = filtering() && total ? `${list.length}/${total}` : String(total || "");
-      search.style.display = total > LIST_SEARCH_MIN || filtering() ? "flex" : "none";
-      if (!total) {
-        const e = el("div", "empty");
-        e.textContent = "（暂无，添加后会显示在这里）";
-        chips.appendChild(e);
-        renderBar();
-        return;
-      }
-      if (!list.length) {
-        const e = el("div", "empty");
-        e.textContent = `（${total} 条里没有匹配「${query.trim()}」的项）`;
-        chips.appendChild(e);
-        renderBar();
-        return;
-      }
-      resetNameBudget();
-      const shown = list.slice(0, CHIP_RENDER_MAX);
-      shown.forEach((entry) => {
-        const chip = el("span", "chip" + (manage && selected.has(entry.key) ? " sel" : ""));
-        const txt = document.createElement("span");
-        model.decorate(entry, chip, txt, renderChips);
-        chip.appendChild(txt);
-        if (manage) {
-          chip.style.cursor = "pointer";
-          chip.title = "点击勾选 / 取消";
-          chip.onclick = () => {
-            if (selected.has(entry.key)) selected.delete(entry.key);
-            else selected.add(entry.key);
-            chip.classList.toggle("sel", selected.has(entry.key));
-            renderBar();
-          };
-        } else {
-          if (entry.path) {
-            const off = isRuleDisabled(entry.path, entry.value);
-            if (off) chip.classList.add("off");
-            const t = document.createElement("b");
-            t.className = "chip-toggle";
-            t.textContent = off ? "▶" : "⏸";
-            t.title = off ? "重新启用这条规则" : "暂时停用这条规则（保留在名单里，不参与匹配）";
-            t.onclick = (ev) => {
-              ev.stopPropagation();
-              toggleRuleDisabled(entry.path, entry.value);
-              renderChips();
-            };
-            chip.appendChild(t);
-          }
-          const x = document.createElement("b");
-          x.textContent = "✕";
-          x.title = "删除";
-          x.onclick = () => {
-            const { arr, value } = entry;
-            const at = arr.indexOf(value);
-            removeFromList(arr, value);
-            renderChips();
-            toast(`已删除：${value}`, "info", {
-              label: "撤销",
-              onClick: () => {
-                restoreToList(arr, value, at);
-                renderChips();
-              }
-            });
-          };
-          chip.appendChild(x);
-        }
-        chips.appendChild(chip);
-      });
-      if (list.length > shown.length) {
-        const more = el("div", "empty");
-        more.textContent = `⋯ 还有 ${list.length - shown.length} 条未显示（共 ${list.length} 条）。用上面的搜索框查找具体条目；批量操作仍作用于全部 ${list.length} 条。`;
-        chips.appendChild(more);
-      }
-      renderBar();
+    clear.onclick = () => {
+      resetFilter();
+      renderChips();
+      sInput.focus();
     };
-    const setQuery = (v) => {
-      if (query === v) return;
-      query = v;
+    manageBtn.onclick = () => {
+      manage = !manage;
       selected.clear();
       renderChips();
     };
-    sInput.addEventListener("input", () => setQuery(sInput.value));
-    sClear.onclick = () => {
-      sInput.value = "";
-      setQuery("");
-      sInput.focus();
+    const all = el("button", "chip-act");
+    const invert = el("button", "chip-act", "反选");
+    const remove = el("button", "chip-act danger");
+    const wipe = el("button", "chip-act danger");
+    bar2.append(all, invert, remove, wipe);
+    const updateCount = () => {
+      remove.disabled = !selected.size;
+      remove.textContent = `删除所选 (${selected.size})`;
     };
-    const doAdd = () => {
-      if (model.add(input.value)) {
-        input.value = "";
-        sInput.value = "";
-        setQuery("");
-        renderChips();
+    const select = (chip, checked) => {
+      chip.classList.toggle("sel", checked);
+      chip.setAttribute("aria-checked", String(checked));
+    };
+    const selectMany = (reverse) => {
+      for (const { key } of visible) {
+        if (reverse && selected.has(key)) selected.delete(key);
+        else selected.add(key);
       }
+      chips.querySelectorAll(".chip").forEach((chip, i) => select(chip, selected.has(visible[i].key)));
+      updateCount();
     };
-    btn.onclick = doAdd;
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") doAdd();
-    });
+    all.onclick = () => selectMany(false);
+    invert.onclick = () => selectMany(true);
+    const bulkRemove = async (whole) => {
+      const rows = whole ? visible : visible.filter((e) => selected.has(e.key));
+      if (!rows.length) return;
+      const query = sInput.value.trim();
+      const clearList = whole && !query;
+      const title = clearList ? "清空列表" : whole ? "删除匹配项" : "删除所选";
+      const target = clearList ? "全部" : whole ? `匹配「${query}」的` : "选中的";
+      const valid = watchConfig();
+      if (!await confirmModal(
+        `确定删除「${o.label}」中${target} ${rows.length} 条规则？此操作不可撤销。`,
+        { title, okText: clearList ? "清空" : "删除", danger: true }
+      )) return;
+      if (!valid() || !sec.isConnected) return toast("名单已更新，请重新选择", "warn");
+      if (clearList) model.clear();
+      else removeEntries(rows);
+      selected.clear();
+      renderChips();
+      toast(`已删除 ${rows.length} 条`);
+    };
+    remove.onclick = () => bulkRemove(false);
+    wipe.onclick = () => bulkRemove(true);
+    const openActions = async (chip, entry, text, detail, off) => {
+      const { arr, value, path } = entry;
+      const action = await chooseAction(chip, text, detail, off, !subscription);
+      if (!action) return;
+      const at = arr.indexOf(value);
+      if (!sec.isConnected || at < 0 || path && off !== isRuleDisabled(path, value))
+        return toast("名单已更新，请重新选择", "warn");
+      const index = Array.prototype.indexOf.call(chips.children, chip);
+      if (action === "toggle" && path) toggleRuleDisabled(path, value);
+      if (action === "remove" && !subscription && removeFromList(arr, value)) {
+        toast(`已删除：${text}`, "info", {
+          label: "撤销",
+          onClick: () => {
+            restoreToList(arr, value, at);
+            renderChips();
+          }
+        });
+      }
+      renderChips();
+      const next2 = chips.querySelectorAll(".chip");
+      (next2[Math.min(index, next2.length - 1)] || lab).focus({ preventScroll: true });
+    };
+    function renderChips() {
+      const total = model.count();
+      if (!total) {
+        manage = false;
+        resetFilter();
+      }
+      const query = sInput.value.trim();
+      visible = filterBy(model.entries(), query, texts);
+      if (selected.size) {
+        const keys = new Set(visible.map((e) => e.key));
+        for (const key of selected) if (!keys.has(key)) selected.delete(key);
+      }
+      cnt.textContent = query ? `${visible.length}/${total}` : String(total || "");
+      search.hidden = total <= LIST_SEARCH_MIN && !sInput.value;
+      clear.hidden = !sInput.value;
+      body.classList.toggle("compact-tools", !!total && search.hidden && !!o.hint);
+      tools.hidden = !total || !!subscription && search.hidden;
+      manageBtn.innerHTML = manage ? "完成" : glyph("batch") + "批量管理";
+      manageBtn.setAttribute("aria-pressed", String(manage));
+      bar2.hidden = !manage;
+      if (manage) {
+        all.textContent = query ? "全选匹配" : "全选";
+        wipe.textContent = query ? "删除匹配" : "清空";
+        all.disabled = invert.disabled = wipe.disabled = !visible.length;
+        updateCount();
+      }
+      const fragment = document.createDocumentFragment();
+      if (!visible.length) fragment.append(el("div", "empty", total ? "没有匹配的规则" : "暂无规则"));
+      resetNameBudget();
+      const shown = visible.slice(0, CHIP_RENDER_MAX);
+      for (const entry of shown) {
+        const chip = el("button", "chip");
+        const txt = el("span", "chip-text");
+        model.decorate(entry, chip, txt, renderChips);
+        const text = txt.textContent || String(entry.value);
+        const detail = chip.title || (model.people ? "按完整名称匹配" : "");
+        const off = entry.path ? isRuleDisabled(entry.path, entry.value) : void 0;
+        chip.title = [text, detail !== text && detail, off && "已停用"].filter(Boolean).join(" · ");
+        chip.setAttribute("aria-label", chip.title);
+        chip.append(txt);
+        if (off) {
+          chip.classList.add("off");
+          chip.append(el("span", "chip-state", "已停用"));
+        }
+        if (manage) {
+          const box = el("span", "chip-check");
+          box.innerHTML = glyph("check");
+          chip.prepend(box);
+          chip.setAttribute("role", "checkbox");
+          select(chip, selected.has(entry.key));
+          chip.onclick = () => {
+            if (!selected.delete(entry.key)) selected.add(entry.key);
+            select(chip, selected.has(entry.key));
+            updateCount();
+          };
+        } else {
+          const more = el("span", "chip-more");
+          more.innerHTML = glyph("more");
+          chip.append(more);
+          chip.setAttribute("aria-haspopup", "dialog");
+          chip.onclick = () => openActions(chip, entry, text, detail, off);
+        }
+        fragment.append(chip);
+      }
+      if (visible.length > shown.length) {
+        const note = subscription ? "可搜索其余规则。" : `批量操作会影响全部 ${visible.length} 条匹配结果。`;
+        fragment.append(el("div", "empty", `仅显示前 ${shown.length} 条。${note}`));
+      }
+      chips.replaceChildren(fragment);
+    }
     renderChips();
-    host.appendChild(sec);
+    host2.appendChild(sec);
+  }
+
+  // src/ui/panel/search.ts
+  var aliasTitles = {
+    "bfb-health-refresh": "运行状态",
+    "bfb-rh-refresh": "规则分析",
+    "bfb-spamratio": "低点赞率过滤",
+    "bfb-log-toggle": "屏蔽记录",
+    "bfb-presets": "预置规则库",
+    "bfb-api": "联网过滤",
+    "bfb-fuzzy": "模糊匹配",
+    "bfb-search-strict": "严格搜索"
+  };
+  var aliases = {
+    "bfb-hoverbtn": "不看这个 悬浮 快捷屏蔽",
+    "bfb-log-toggle": "误伤 恢复 找回 撤销 屏蔽记录 放行",
+    "bfb-search-mode": "搜不到 搜索豁免 搜索白名单",
+    "bfb-presets": "预设 词库 预置",
+    "bfb-api": "联网 精确过滤 标签不生效 作者资料 UP画像 作者条件",
+    "bfb-fuzzy": "反绕过",
+    "bfb-spamratio": "营销号识别",
+    "bfb-health-refresh": "运行自检",
+    "bfb-rh-refresh": "规则体检",
+    "bfb-list-block": "批量拉黑 账号操作",
+    "bfb-search-strict": "搜索页钝刀模式 钝刀模式"
+  };
+  var norm = (s) => toHalfWidth(s).toLowerCase().replace(/\s/g, "");
+  function searchPanel(groups, names, query, host2, visit) {
+    host2.replaceChildren();
+    const word = norm(query);
+    if (!word) return 0;
+    const results = [];
+    for (const [tab, group] of Object.entries(groups)) {
+      for (const section of group.querySelectorAll(":scope > .sec")) {
+        const title = (section.querySelector(":scope > .field-head .lt")?.textContent || section.querySelector("label, summary")?.textContent || section.querySelector("button")?.textContent || "").trim().replace(/刷新$/, "").trim();
+        let hit;
+        const add = (target, label, score, filter) => {
+          if (!hit || hit.score < score) hit = { tab, title: label, target, score, filter };
+        };
+        if (section.querySelector("#bfb-api") && ["up画像", "作者条件"].includes(word))
+          add(section.querySelector("#bfb-up-level"), "作者条件", 100);
+        if (tab === "black" && title === "UP 主" && ["屏蔽up", "屏蔽up主", "屏蔽作者", "本地屏蔽up"].includes(word))
+          add(section, "屏蔽 UP 主", 100);
+        if (fieldMatches.get(section)?.(query.trim().toLowerCase())) add(section, title + " · " + query, 85, query);
+        if (section.id === "bfb-help-syntax" && "使用帮助".includes(word)) add(section, "使用帮助 · 规则语法", 95);
+        const plain = norm(title);
+        if (plain.includes(word)) add(section, title, plain === word ? 100 : 70);
+        for (const control of section.querySelectorAll("[id]")) {
+          const alias = aliases[control.id];
+          const row = control.closest(".switch,tr") || control;
+          const label = (control.getAttribute("aria-label") || row.textContent || "").trim();
+          if (alias?.split(" ").some((term) => norm(term) === word))
+            add(control, aliasTitles[control.id] || label.slice(0, 32) || title, 95);
+          else if (label && norm(label).includes(word)) {
+            const parent = control.closest("#bfb-api-body[hidden],#bfb-cmt-body[hidden]");
+            add(control, label.slice(0, 38) + (parent ? " · 需先启用" : ""), 60);
+          }
+        }
+        if (!hit && norm(section.textContent || "").includes(word)) add(section, title || "相关设置", 10);
+        if (hit) results.push(hit);
+      }
+    }
+    for (const result of results.sort((a, b) => b.score - a.score)) {
+      const b = document.createElement("button");
+      b.innerHTML = `<small></small><span></span>${glyph("arrow")}`;
+      b.querySelector("small").textContent = names.get(result.tab) || "";
+      b.querySelector("span").textContent = result.title;
+      b.onclick = () => visit(result);
+      host2.append(b);
+    }
+    if (!results.length) host2.textContent = "没有找到结果。试试「误伤」「不看这个」或「搜不到」。";
+    return results.length;
+  }
+
+  // src/ui/panel/ctx.ts
+  function q(root, sel) {
+    const el2 = root.querySelector(sel);
+    if (!el2) throw new Error("[bfb] 面板模板缺少元素: " + sel);
+    return el2;
+  }
+  var statsRefresh = null;
+  function setStatsRefresh(fn) {
+    statsRefresh = fn;
+  }
+  function runStatsRefresh() {
+    if (statsRefresh) statsRefresh();
+  }
+  function hasStatsRefresh() {
+    return !!statsRefresh;
+  }
+
+  // src/ui/panel/guides.ts
+  function wireGuides(ctx) {
+    const { groups, go } = ctx;
+    function guide(tab, links) {
+      const host2 = groups[tab];
+      const nav = document.createElement("nav");
+      nav.className = "bfb-guide";
+      const status = document.createElement("div");
+      status.setAttribute("aria-live", "polite");
+      nav.append(status);
+      for (const [title, selector] of links) {
+        const jump = document.createElement("button");
+        jump.textContent = title;
+        jump.onclick = () => go(tab, selector);
+        nav.append(jump);
+      }
+      host2.prepend(nav);
+      return status;
+    }
+    const api = guide("api", [
+      ["数值范围", ".numgrid"],
+      ["发布时间", "#bfb-maxage"],
+      ["低点赞率", "#bfb-spamratio"],
+      ["加载", "#bfb-boost"],
+      ["搜索", "#bfb-search-mode"],
+      ["联网条件", "#bfb-api"],
+      ["标签与简介", ".field"]
+    ]);
+    const comment = guide("comment", [
+      ["过滤条件", "#bfb-cmt"],
+      ["屏蔽名单", ".field"],
+      ["放行名单", ".allow"]
+    ]);
+    const switchList = (tab, other, text) => {
+      const b = document.createElement("button");
+      b.className = "bfb-context";
+      b.textContent = text;
+      b.onclick = () => go(other);
+      groups[tab].prepend(b);
+    };
+    switchList("black", "allow", "屏蔽未生效？检查白名单 ›");
+    switchList("allow", "black", "放行优先于屏蔽 · 返回黑名单 ›");
+    const table = q(groups.api, ".numgrid");
+    table.querySelectorAll("tr").forEach((row) => {
+      row.querySelectorAll("input").forEach((el2, i) => el2.setAttribute("aria-label", row.cells[0].textContent + (i === 0 ? "下限" : "上限")));
+    });
+    const rangeNote = document.createElement("div");
+    rangeNote.className = "stat";
+    rangeNote.setAttribute("role", "status");
+    table.after(rangeNote);
+    const apiNote = document.createElement("div");
+    apiNote.className = "stat";
+    q(groups.api, "#bfb-api-body").before(apiNote);
+    const summary = () => {
+      const b = CONFIG.block;
+      const search = q(groups.api, "#bfb-search-mode").selectedOptions[0]?.textContent || "";
+      const context = groups.base.querySelector("#bfb-search-context");
+      if (context) context.textContent = "搜索页 · " + search + " ›";
+      const invalid = [
+        ["播放量", b.minViews, b.maxViews],
+        ["点赞数", b.minLikes, b.maxLikes],
+        ["时长", b.minDuration, b.maxDuration],
+        ["发布日期", b.minAgeDays, b.maxAgeDays]
+      ].filter(([, min, max]) => Number(max) > 0 && Number(min) > Number(max)).map(([title]) => title);
+      rangeNote.classList.toggle("danger", invalid.length > 0);
+      rangeNote.textContent = invalid.length ? invalid.join("、") + "下限大于上限，可能过滤全部结果，请调整。" : "";
+      const ranges = [
+        [b.minViews, b.maxViews, "播放量", "万"],
+        [b.minLikes, b.maxLikes, "点赞数", ""],
+        [b.minDuration, b.maxDuration, "时长", "秒"],
+        [b.minAgeDays, b.maxAgeDays, "发布", "天"]
+      ].flatMap(
+        ([low, high, title, unit]) => low || high ? [String(title) + (low && high ? low + "–" + high : low ? " ≥ " + low : " ≤ " + high) + unit] : []
+      );
+      if (b.spamLikeRatio) ranges.push("低点赞率过滤");
+      api.textContent = (CONFIG.enabled ? "" : "已暂停 · ") + "搜索 · " + search + (CONFIG.searchMode !== "off" && CONFIG.searchStrict ? "（严格）" : "") + (CONFIG.apiFilters ? "　联网过滤已开启" : "　联网过滤已关闭") + (ranges.length ? "\n" + ranges.join(" · ") : "");
+      q(groups.api, ".bfb-guide").classList.toggle("invalid", invalid.length > 0);
+      if (invalid.length) api.textContent += "\n请修正范围 · " + invalid.join("、");
+      apiNote.textContent = CONFIG.apiFilters ? "" : "作者条件、充电专属、标签和简介规则暂不生效。";
+      comment.textContent = !CONFIG.comment.enabled ? "评论过滤已关闭 · 已保留名单和条件" : (!CONFIG.enabled ? "全局过滤已暂停" : "评论过滤中") + " · 命中后" + (CONFIG.comment.collapse ? "折叠" : "隐藏");
+    };
+    groups.api.addEventListener("change", summary);
+    groups.comment.addEventListener("change", summary);
+    groups.base.addEventListener("change", summary);
+    summary();
+  }
+
+  // src/ui/panel.styles.ts
+  GM_addStyle(`
+.bfb-gutter-fix > *{margin-right:0 !important}
+.bfb-review{outline:2px solid #fb7299 !important;outline-offset:-2px;border-radius:8px;position:relative !important}
+.bfb-tag{position:absolute;top:6px;left:6px;z-index:9;display:flex;align-items:center;gap:6px;background:rgba(251,114,153,.95);color:#fff;border-radius:8px;padding:3px 6px;font-size:11px;font-family:system-ui,Arial;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+.bfb-tag .rs{white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
+.bfb-tag button{border:none;border-radius:6px;background:#fff;color:#1b7a3d;font-size:11px;padding:2px 6px;cursor:pointer;white-space:nowrap}
+/* 变量限定在脚本自己的界面内，避免改变站点主题。 */
+#bfb-panel,#bfb-badge,#bfb-ctxmenu,.bfb-toast,.bfb-modal {
+  --bg:#f5f6fa; --card:#fff; --line:#e6e7ee; --fg:#202330; --muted:#626879;
+  --accent:#c52b5e; --tint:#ffedf3; --brand:#c72d60; --track:#bdc3cf;
+  --good:#08775f; --mint:#e4f7f0; --danger:#b62431;
+  font:14px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--fg); color-scheme:light; box-sizing:border-box; overflow-wrap:anywhere;
+}
+@media (prefers-color-scheme:dark) {
+  #bfb-panel,#bfb-badge,#bfb-ctxmenu,.bfb-toast,.bfb-modal {
+    --bg:#16171c; --card:#22242c; --line:#353844; --fg:#f0f1f6; --muted:#adb3c4;
+    --accent:#ff8aaf; --tint:#452734; --track:#555b6b;
+    --good:#6ee2bf; --mint:#163c36; --danger:#ff9c98; color-scheme:dark;
+  }
+}
+:is(#bfb-panel,#bfb-ctxmenu,.bfb-toast,.bfb-modal) *{box-sizing:border-box}
+:where(#bfb-panel,#bfb-ctxmenu,.bfb-toast,.bfb-modal) :is(button,input,select,textarea) {
+  font:inherit; color:inherit; border:0; margin:0; padding:0; background:transparent; accent-color:var(--accent);
+}
+:is(#bfb-panel,#bfb-ctxmenu,.bfb-toast,.bfb-modal) :is(button,summary),#bfb-badge {cursor:pointer}
+:is(#bfb-panel,#bfb-ctxmenu,.bfb-toast,.bfb-modal) :focus-visible,#bfb-badge:focus-visible {
+  outline:2px solid var(--accent); outline-offset:2px;
+}
+#bfb-badge {
+  position:fixed; right:18px; bottom:18px; z-index:99999; display:flex; align-items:center;
+  gap:7px; padding:9px 14px; border-radius:24px; border:0; background:var(--brand);
+  box-shadow:0 4px 18px #24243921; color:white; font-size:13px; font-weight:600;
+}
+#bfb-badge.off{background:#596076}
+#bfb-badge.warn{background:#a3520a}
+#bfb-badge.compact{padding:7px 10px; gap:4px}
+#bfb-ctxmenu,.bfb-toast,.bfb-modal{border-radius:14px; background:var(--card); box-shadow:0 10px 44px #14172730; border:1px solid var(--line)}
+#bfb-ctxmenu{position:fixed; z-index:100002; padding:6px; max-width:94vw; max-height:94vh; overflow:auto}
+#bfb-ctxmenu .bfb-ctx-item{display:block; width:100%; text-align:left; padding:8px 12px; border-radius:8px}
+#bfb-ctxmenu .bfb-ctx-item:hover{background:var(--bg); color:var(--accent)}
+#bfb-toasts{position:fixed; bottom:72px; right:18px; z-index:100001; display:grid; gap:8px; max-width:min(380px,92vw); pointer-events:none}
+@media(min-width:880px){body:has(#bfb-panel.open) #bfb-toasts{right:448px}}
+.bfb-toast{display:flex; align-items:center; gap:10px; padding:12px 16px; font-size:13px; border-left:4px solid var(--accent)}
+.bfb-toast .bfb-toast-act{pointer-events:auto; flex:none; color:var(--accent); font-weight:600}
+.bfb-toast.success{border-left-color:var(--good)}
+.bfb-toast.warn{border-left-color:#df8f38}
+.bfb-toast.error{border-left-color:var(--danger)}
+.bfb-modal-back{position:fixed; inset:0; z-index:100003; background:#11142170; display:grid; place-items:center}
+.bfb-modal{width:min(412px,94vw); max-height:90vh; padding:22px; overflow:auto; overscroll-behavior:contain}
+.bfb-modal-title{font-weight:700; font-size:17px}
+.bfb-modal.danger .bfb-modal-title{color:var(--danger)}
+.bfb-modal-msg{white-space:pre-wrap; margin:12px 0; line-height:1.7}
+.bfb-modal-btns{display:flex; justify-content:flex-end; gap:10px; margin-top:20px}
+.bfb-modal .bfb-modal-btn,#bfb-panel :is(button.act,.addrow button,button.ghost){
+  background:var(--brand); color:white; border-radius:8px; font-size:13px; padding:7px 13px; font-weight:550;
+}
+.bfb-modal .bfb-modal-btn.ghost,#bfb-panel button.ghost{background:var(--bg); color:var(--fg); box-shadow:inset 0 0 0 1px var(--line)}
+.bfb-modal .bfb-modal-btn.danger{background:#b52934}
+#bfb-panel {
+  position:fixed; inset:0 0 0 auto; z-index:100000; width:min(428px,100vw); background:var(--bg);
+  overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; padding:0 16px 22px;
+  visibility:hidden; transform:translateX(100%); scroll-padding-top:148px; outline:none;
+}
+#bfb-panel.open{visibility:visible; transform:none; box-shadow:-8px 0 36px #11162a1a}
+@media(prefers-reduced-motion:no-preference){
+  #bfb-panel.open{transition:transform .18s ease-out}
+  #bfb-panel .switch input::after{transition:transform .14s}
+}
+#bfb-panel .bfb-head{position:sticky; top:0; z-index:4; background:var(--card); margin:0 -16px 16px; padding:16px 18px 0; border-bottom:1px solid var(--line)}
+#bfb-panel h2{display:flex; align-items:center; gap:8px; font:700 18px/1.3 system-ui; margin:0 0 14px; color:var(--fg)}
+#bfb-panel .bfb-logo,#bfb-panel .status-icon{display:grid; place-items:center; width:32px; height:32px; border-radius:10px; color:white; background:linear-gradient(145deg,#fa759f,#cf275f)}
+#bfb-panel .bfb-logo svg,#bfb-panel .status-icon svg{width:21px; height:21px}
+#bfb-panel h2 small,#bfb-panel .bfb-finder small{font-size:11px; color:var(--muted); background:var(--bg); padding:3px 6px; border-radius:6px; font-weight:500}
+#bfb-panel h2 a,#bfb-panel .x{display:flex; align-items:center; gap:3px; font-size:12px; color:var(--muted); text-decoration:none; font-weight:500}
+#bfb-panel .bfb-brand{display:grid;gap:2px;margin-right:auto}
+#bfb-panel .bfb-meta{display:flex;gap:8px;align-items:center}
+#bfb-panel .bfb-meta small{padding:1px 5px}
+#bfb-panel .bfb-meta a:hover{text-decoration:underline}
+#bfb-panel h2 a svg{width:14px}
+#bfb-panel .x{padding:6px; border-radius:8px; background:var(--bg)}
+#bfb-panel .bfb-finder{display:flex; gap:8px; align-items:center; padding:0 12px; height:38px; background:var(--bg); border-radius:10px; color:var(--muted); font-size:13px}
+#bfb-panel .bfb-finder small{border-left:1px solid var(--line); border-radius:0; padding:0 0 0 10px; font-size:12px}
+#bfb-panel .bfb-finder input{flex:1; min-width:0; color:var(--fg); outline:none}
+#bfb-panel .bfb-finder:focus-within{outline:2px solid var(--accent)}
+#bfb-panel.finding .bfb-head{padding-bottom:15px}
+#bfb-panel .tool-links{display:flex; flex-wrap:wrap; gap:6px}
+#bfb-panel .tool-links button{flex:1 0 22%}
+#bfb-panel .tool-links button:nth-child(-n+3){flex-basis:30%}
+#bfb-panel .tool-links button{background:var(--card); border:1px solid var(--line); padding:7px 0; font-size:13px; border-radius:8px}
+#bfb-panel .tool-links button:hover{color:var(--accent); border-color:currentColor}
+#bfb-panel.finding :is(h3,.tool-links){display:none}
+#bfb-panel #bfb-list-block,#bfb-panel #bfb-reset{color:var(--danger)}
+#bfb-panel #bfb-log-toggle{margin-left:auto}
+#bfb-panel .numgrid .u{margin-left:5px; color:var(--muted)}
+.bfb-modal .bfb-targets{max-height:35vh; overflow:auto; overscroll-behavior:contain; background:var(--bg); border-radius:10px; padding:6px 12px}
+.bfb-modal .bfb-targets label{display:flex; align-items:center; gap:10px; padding:9px 0; cursor:pointer}
+.bfb-modal .bfb-targets input{flex:none; width:16px; height:16px}
+.bfb-modal .bfb-modal-btn:disabled{cursor:default; opacity:.5}
+.bfb-modal .bfb-modal-btn{min-width:76px}
+#bfb-panel .switch input[type=checkbox]:focus-visible{outline:2px solid var(--accent)}
+#bfb-panel .tabs{display:flex; margin-top:6px; justify-content:space-between}
+#bfb-panel .tab{padding:11px 3px; font-size:14px; color:var(--muted); border-bottom:3px solid transparent}
+#bfb-panel .tab.active{border-color:var(--accent); color:var(--accent); font-weight:650}
+#bfb-panel .bfb-group{display:none}
+#bfb-panel .bfb-group.active{display:block}
+#bfb-panel h3{font-size:13px; font-weight:500; margin:20px 4px 8px; color:var(--muted)}
+#bfb-panel .sec{background:var(--card); margin:12px 0; border-radius:14px; border:1px solid var(--line); padding:15px 17px}
+#bfb-panel .sec>label:not(.switch){display:flex; align-items:center; gap:8px; font-size:15px; font-weight:650}
+#bfb-panel .sec>label svg{color:var(--accent)}
+#bfb-panel .switch{display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 0; cursor:pointer; font-size:14px; font-weight:400}
+#bfb-panel .switch small{font-size:12px; color:var(--muted)}
+#bfb-panel .switch input[type=checkbox] {
+  appearance:none; cursor:pointer; flex:none; border-radius:16px; width:36px; height:21px; background:var(--track); padding:3px;
+}
+#bfb-panel .switch input[type=checkbox]::after{content:''; display:block; width:15px; height:15px; border-radius:50%; background:white; box-shadow:0 1px 3px #0002}
+#bfb-panel .switch input[type=checkbox]:checked{background:var(--brand)}
+#bfb-panel .switch input[type=checkbox]:checked::after{transform:translateX(15px)}
+#bfb-panel :is(.overview,.preferences,.type-grid) .switch{flex-wrap:nowrap; padding:11px 0}
+#bfb-panel :is(.overview,.preferences,.type-grid) .switch :is(input,select){margin-left:auto}
+#bfb-panel .preferences>label.switch{border-bottom:1px solid var(--line)}
+#bfb-panel :is(.preferences,.content-types)>label:first-child{margin-bottom:6px}
+#bfb-panel .type-grid{display:grid; grid-template-columns:1fr 1fr; gap:0 24px}
+#bfb-panel .overview{background:var(--mint); color:var(--good); border-color:transparent}
+#bfb-panel .overview .switch{gap:12px; padding:0}
+#bfb-panel .status-icon{background:var(--card); color:inherit; width:40px; height:40px; border-radius:13px}
+#bfb-panel .overview .switch input[type=checkbox]:checked{background:#118066}
+#bfb-panel .overview:has(input:not(:checked)){background:var(--card); color:var(--muted)}
+#bfb-panel .overview strong{display:block; font-size:16px}
+#bfb-panel .overview small{color:inherit; font-variant-numeric:tabular-nums}
+#bfb-panel .bfb-scope{margin:7px 0 4px}
+#bfb-panel .bfb-scope[open]{background:var(--bg); border-radius:8px; padding:10px}
+#bfb-panel :is(.hint,.stat,.grp-tip,.empty,.bfb-sub-status){font-size:12px; line-height:1.7; color:var(--muted); margin-top:7px}
+#bfb-panel summary{color:var(--muted); font-size:12px}
+#bfb-panel .bfb-dyn-types summary{font-size:14px; color:var(--fg); font-weight:600}
+#bfb-panel .bfb-dyn-list{margin-top:8px}
+#bfb-panel .bfb-sub-row{border-top:1px solid var(--line); margin-top:12px; padding-top:12px}
+#bfb-panel .bfb-sub-url{font-size:13px}
+#bfb-panel .bfb-listta{width:100%; resize:vertical; font-size:13px}
+#bfb-panel a.manage{color:var(--accent)}
+#bfb-panel :is(.toolbar,.chip-bar,.chips,.addrow,.log-row){display:flex; align-items:center; gap:7px; margin-top:10px; flex-wrap:wrap}
+#bfb-panel :is(input:not([type=checkbox]):not(.bfb-finder input,.chip-search input),select,textarea),.bfb-modal .bfb-modal-input{
+  min-width:0; max-width:100%; background:var(--bg); border:1px solid var(--line); padding:7px 9px; border-radius:8px; font-size:13px;
+}
+.bfb-modal .bfb-modal-input{width:100%}
+#bfb-panel .addrow :is(input,textarea){flex:1}
+#bfb-panel input[type=number]{width:84px}
+#bfb-panel .numgrid{width:100%; font-size:12px}
+#bfb-panel .numgrid :is(td,th){padding:3px 0; text-align:left}
+#bfb-panel .numgrid input[type=number]{width:clamp(48px,16vw,70px)}
+#bfb-panel .field-head{display:flex;align-items:center;gap:7px;width:100%;text-align:left;font-size:15px;font-weight:650}
+#bfb-panel .field-head .lt{flex:1;min-width:0}
+#bfb-panel .field-head .caret{display:flex;color:var(--muted)}
+#bfb-panel .field-head .caret svg{width:15px;height:15px}
+#bfb-panel .field-head[aria-expanded=true] .caret{transform:rotate(90deg)}
+#bfb-panel .field-head .cnt{font-size:12px;border-radius:10px;padding:1px 8px;background:var(--tint);color:var(--accent)}
+#bfb-panel .field-head .cnt:empty,#bfb-panel .chips:empty{display:none}
+#bfb-panel .allow{--accent:var(--good);--tint:var(--mint);--brand:#08775f}
+#bfb-panel .sub-field{margin-top:12px}
+#bfb-panel .sub-field .field-head{font-size:13px}
+#bfb-panel .field .addrow{align-items:flex-start;margin-top:12px}
+#bfb-panel .addrow .rule-input{resize:none;line-height:20px;min-height:36px}
+#bfb-panel .field .addrow button{min-height:36px}
+#bfb-panel .field-body :is(input,textarea)::placeholder{color:var(--muted);opacity:.88}
+#bfb-panel .chip-tools{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px}
+#bfb-panel .field-body.compact-tools:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px;align-items:center}
+#bfb-panel .compact-tools>:is(.addrow,.chips,.chip-bar){grid-column:1/-1}
+#bfb-panel .compact-tools .chip-tools{margin-top:7px}
+#bfb-panel .chip-search{display:flex;align-items:center;flex:1;min-width:0;gap:6px;height:33px;padding:0 8px;background:var(--bg);color:var(--muted);border:1px solid var(--line);border-radius:8px}
+#bfb-panel .chip-search:focus-within{outline:2px solid var(--accent);outline-offset:1px}
+#bfb-panel .chip-search input{min-width:0;flex:1;outline:none;font-size:12px;color:var(--fg)}
+#bfb-panel .chip-search input::-webkit-search-cancel-button{display:none}
+#bfb-panel .chip-search-x{display:flex;padding:3px}
+#bfb-panel .chip-manage{display:flex;align-items:center;gap:5px;font-size:12px;font-weight:550;padding:5px 2px}
+#bfb-panel .chip-tools svg{width:16px;height:16px;flex:none}
+#bfb-panel .chip-tools button:hover,#bfb-panel .chip-manage[aria-pressed=true]{color:var(--accent)}
+#bfb-panel .field .chip-bar{gap:5px}
+#bfb-panel .chip-bar .chip-act.danger{color:var(--danger)}
+#bfb-panel .chip-bar :not(.danger)+.danger{margin-left:auto}
+#bfb-panel .chips{max-height:274px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;gap:6px 8px}
+#bfb-panel .chips.people{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+#bfb-panel .chips .empty{grid-column:1/-1;flex-basis:100%;margin-top:0;overflow-wrap:anywhere}
+#bfb-panel .chip{display:flex;min-width:0;max-width:100%;align-items:center;gap:6px;background:var(--bg);border-radius:8px;padding:5px 8px 5px 10px;font-size:13px;text-align:left}
+#bfb-panel .people .chip{height:34px;gap:7px;padding-inline:11px 9px}
+#bfb-panel .chip-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bfb-panel .chip.group .chip-text{font-family:monospace}
+#bfb-panel .chip.off,#bfb-panel .chip-more{color:var(--muted)}
+#bfb-panel .chip-state{margin-left:auto;white-space:nowrap;font-size:11px;flex:none}
+#bfb-panel .chip-more{display:flex;opacity:.78}
+#bfb-panel .chip-text+.chip-more{margin-left:auto}
+#bfb-panel .chip-more svg{width:16px;height:16px;stroke-width:3}
+#bfb-panel .chip-check{display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.3px var(--track)}
+#bfb-panel .chip-check svg{width:13px;height:13px;stroke-width:2.6;visibility:hidden}
+#bfb-panel .chip:focus-visible{outline-offset:-2px}
+#bfb-panel .chip:enabled:hover{filter:none;background:var(--line)}
+#bfb-panel .chip:hover .chip-more{opacity:1;color:var(--accent)}
+#bfb-panel .chip.sel,#bfb-panel .chip.sel:hover{background:var(--tint);color:var(--accent);box-shadow:inset 0 0 0 1px currentColor}
+#bfb-panel .chip.sel .chip-check{background:var(--brand);color:white;box-shadow:none}
+#bfb-panel .chip.sel .chip-check svg{visibility:visible}
+.bfb-modal-back.bfb-anchored{background:transparent}
+.bfb-anchored .bfb-modal{position:absolute;width:min(224px,94vw);padding:6px;border-radius:11px;box-shadow:0 8px 32px #0003}
+.bfb-anchored .bfb-modal-title{font-size:13px;padding:6px 30px 5px 9px;overflow-wrap:anywhere;max-height:32vh;overflow:auto;white-space:pre-wrap}
+.bfb-anchored .chip-detail{color:var(--muted);font-size:12px;padding:0 9px 6px;overflow-wrap:anywhere}
+.bfb-anchored button{display:flex;align-items:center;gap:8px;width:100%;padding:8px 9px;border-radius:7px;font-size:13px}
+.bfb-anchored .chip-close{position:absolute;right:7px;top:7px;width:auto;padding:6px;color:var(--muted)}
+.bfb-anchored .chip-remove{color:var(--danger)}
+.bfb-anchored button:hover{background:var(--bg)}
+.bfb-anchored .chip-toggle{margin-top:3px}
+@media(max-width:370px){
+  #bfb-panel .people .chip{padding-inline:7px;gap:4px}
+  #bfb-panel .field .chip-bar .chip-act{padding-inline:5px}
+  #bfb-panel .chips.people{column-gap:5px}
+}
+@media(max-width:319px){#bfb-panel .chips.people{grid-template-columns:1fr}}
+#bfb-panel :is(.chip-act,.log-blk,.log-undo,.log-pass){padding:5px 8px; border-radius:7px; background:var(--bg); color:var(--muted); font-size:12px}
+#bfb-panel :is(.chip-act.primary,.log-rs){color:var(--accent)}
+#bfb-panel :is(.log-blk,.danger){color:var(--danger)}
+#bfb-panel :is(.log-pass,.log-undo){color:var(--good)}
+#bfb-panel .log-row{font-size:12px; padding-bottom:8px; border-bottom:1px solid var(--line)}
+#bfb-panel .log-tx{flex:1; min-width:80px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#bfb-panel .log-link{color:inherit}
+#bfb-panel .log-src{padding:2px 4px; margin-right:4px; border-radius:4px; font-size:10px; background:var(--mint); color:var(--good)}
+#bfb-panel .log-src.dom{background:var(--bg); color:var(--muted)}
+#bfb-panel :is(.tab,.field-head,a,summary):hover{color:var(--accent)}
+#bfb-panel button:enabled:hover,.bfb-modal button:hover,#bfb-badge:hover{filter:brightness(.92)}
+#bfb-panel :disabled{opacity:.55; cursor:default}
+@media(max-width:410px){
+  #bfb-panel .sec{padding:13px}
+  #bfb-panel .type-grid{column-gap:12px}
+  #bfb-panel .tab{font-size:13px; padding-inline:1px}
+  #bfb-panel .switch{font-size:13px}
+}
+@media(max-width:350px){
+  #bfb-panel .type-grid{grid-template-columns:1fr}
+}
+@media(max-height:380px){#bfb-panel .bfb-head{position:static} #bfb-panel{scroll-padding-top:6px}}
+
+#bfb-panel .bfb-help-link{font-size:13px;color:var(--accent);margin-left:8px;text-decoration:underline}
+#bfb-panel .bfb-help summary{font-size:14px;font-weight:600}
+#bfb-panel .bfb-help p{margin:10px 0 0;line-height:1.65;font-size:13px;color:var(--muted)}
+#bfb-panel .bfb-help[open]{border-color:var(--accent)}
+#bfb-panel .bfb-help[open] summary{color:var(--accent)}
+#bfb-panel .bfb-health-state{margin-top:10px;font-weight:600}
+#bfb-panel .bfb-health-state.limited{color:var(--danger)}
+/* 概览与导航 */
+#bfb-panel [hidden]{display:none!important}
+#bfb-panel .bfb-head{padding-top:14px}
+#bfb-panel h2{margin-bottom:5px;gap:7px}
+#bfb-panel h2 button{display:grid;place-items:center;width:30px;height:32px;border-radius:9px;color:var(--muted);flex:none}
+#bfb-panel h2 button:hover,#bfb-panel h2 button[aria-expanded=true]{color:var(--accent);background:var(--tint)}
+#bfb-panel .bfb-finder{margin-top:10px}
+#bfb-panel.finding :is(.tabs,.bfb-group){display:none}
+#bfb-panel .bfb-return{padding:7px;color:var(--accent);font-size:13px}
+#bfb-panel #bfb-results{background:var(--card);border-radius:14px;overflow:hidden;padding:10px}
+#bfb-results button{display:flex;align-items:center;gap:10px;text-align:left;width:100%;padding:11px 7px;border-radius:8px}
+#bfb-results button:hover{background:var(--bg)}
+#bfb-results button small{flex:none;color:var(--muted)}
+#bfb-results button span{flex:1;min-width:0}
+#bfb-panel .overview{padding-block:13px;background:var(--card);color:var(--fg);border-color:var(--line)}
+#bfb-panel .overview .status-icon{background:var(--mint);color:var(--good)}
+#bfb-panel .overview:has(input:not(:checked)) .status-icon{background:var(--bg);color:var(--muted)}
+#bfb-panel .overview small{color:var(--muted);font-size:12px}
+#bfb-panel .bfb-shortcuts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+#bfb-panel .bfb-shortcuts button,#bfb-panel .bfb-context{display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;font-weight:550;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:11px 2px}
+#bfb-panel .bfb-shortcuts svg{color:var(--accent);width:16px}
+#bfb-panel .bfb-context{width:100%;color:var(--accent);padding:9px;margin:10px 0}
+#bfb-panel .bfb-shortcuts button:hover,#bfb-panel .tool-links button:hover{color:var(--accent);border-color:currentColor}
+#bfb-panel .recent-head{font-size:16px;font-weight:650;margin:22px 2px 10px;display:flex;align-items:center;justify-content:space-between}
+#bfb-panel .recent-head button{display:flex;align-items:center;color:var(--muted);font-size:13px;font-weight:450}
+#bfb-panel #bfb-recent-list .empty{display:grid;justify-items:center;gap:6px;padding:18px;border-radius:14px;background:var(--card);border:1px solid var(--line);text-align:center}
+#bfb-panel .empty strong{font-size:16px;color:var(--fg)}
+#bfb-panel .empty svg{color:var(--accent);width:26px;height:26px}
+#bfb-panel article.log-row{display:block;background:var(--card);padding:13px;border:1px solid var(--line);border-radius:14px;font-size:14px}
+#bfb-panel .log-main{display:flex;align-items:center;gap:11px}
+#bfb-panel .log-kind{display:grid;place-items:center;background:var(--bg);color:var(--muted);width:49px;height:43px;border-radius:10px;flex:none}
+#bfb-panel .log-kind svg{width:21px;height:21px}
+#bfb-panel .log-tx{white-space:normal;overflow-wrap:anywhere;min-width:0}
+#bfb-panel .log-tx strong{font-size:14px;line-height:1.5;font-weight:600}
+#bfb-panel .log-tx strong:not(:focus-within){display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+#bfb-panel .log-meta,#bfb-panel .log-reason{font-size:12px;color:var(--muted);margin-top:3px}
+#bfb-panel .log-reason{margin:10px 0 0;max-height:6em;overflow:auto;white-space:pre-wrap}
+#bfb-panel .log-current{display:block;color:var(--good);font-weight:550}
+#bfb-panel .log-actions,#bfb-panel .log-extra{display:flex;align-items:center;gap:7px;margin-top:10px;flex-wrap:wrap}
+#bfb-panel .log-actions button,#bfb-panel .log-extra button{background:var(--bg);border-radius:8px;padding:8px 9px;font-size:13px;font-weight:550;flex:auto;color:var(--fg)}
+#bfb-panel .log-actions .primary{background:var(--tint);color:var(--accent)}
+#bfb-panel .log-actions .log-more{flex:0 0 auto;color:var(--muted)}
+#bfb-panel .log-extra button.log-blk,#bfb-panel #bfb-batch-block{color:var(--danger);background:var(--bg)}
+#bfb-panel #bfb-log-list{margin:10px 0;max-height:55vh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+#bfb-panel #bfb-log-list article{padding:12px 0;border:0;border-bottom:1px solid var(--line);border-radius:0}
+#bfb-panel .log-next{margin:8px 0;width:100%}
+#bfb-panel .bfb-guide{background:var(--card);padding:13px;border:1px solid var(--line);border-radius:13px;margin:0 0 12px;display:flex;flex-wrap:wrap;gap:7px}
+#bfb-panel .bfb-guide.invalid div{color:var(--danger)}
+#bfb-panel .bfb-guide div{white-space:pre-line;width:100%;font-size:13px;margin-bottom:2px;font-weight:550}
+#bfb-panel .bfb-guide button,.bfb-quick .bfb-samples button{background:var(--bg);font-size:12px;border-radius:8px;padding:7px 10px;color:var(--fg);max-width:100%;overflow-wrap:anywhere}
+#bfb-panel .bfb-guide button:hover,#bfb-panel .log-actions button:hover,.bfb-quick .bfb-samples button:hover{background:var(--tint);color:var(--accent)}
+#bfb-panel .bfb-dyn-list .switch input{margin-left:auto}
+#bfb-panel .numgrid{table-layout:fixed}
+#bfb-panel .numgrid td:first-child,#bfb-panel .numgrid th:first-child{width:21%}
+#bfb-panel .stat.danger{color:var(--danger)}
+#bfb-panel .switch select{max-width:100%}
+#bfb-panel .bfb-group[data-tab=comment] .switch,#bfb-panel .api .switch{gap:8px}
+#bfb-panel div.switch{cursor:default}
+#bfb-panel label.switch:has(input:disabled){cursor:default;opacity:.7}
+#bfb-panel .log-reason,#bfb-results button span,.bfb-quick .bfb-samples button{overflow-wrap:anywhere}
+#bfb-panel .bfb-return{padding-block:4px}
+#bfb-panel .log-link:hover{text-decoration:underline;color:var(--accent)}
+#bfb-ctxmenu button.bfb-ctx-item{display:flex;gap:9px;align-items:center;padding:10px 12px}
+#bfb-ctxmenu .bfb-ctx-item svg{flex:none}
+#bfb-ctxmenu .bfb-ctx-item.danger{color:var(--danger);border-top:1px solid var(--line);border-radius:0}
+.bfb-quick select{width:100%;padding:9px;margin:14px 0 10px;background:var(--bg);border:1px solid var(--line);border-radius:9px}
+.bfb-quick .bfb-samples{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.bfb-quick .bfb-modal-msg{color:var(--muted);font-size:13px}
+.bfb-modal .bfb-modal-msg{max-height:45vh;overflow:auto}
+.bfb-modal .bfb-modal-btns{flex-wrap:wrap}
+#bfb-toasts{max-height:44vh;overflow:auto}
+.bfb-toast .bfb-toast-msg{max-height:28vh;overflow:auto}
+.bfb-tag{max-width:100%;flex-wrap:wrap}
+@media(max-width:405px){#bfb-panel h2{gap:5px}#bfb-panel .log-actions button{padding:8px;font-size:12px}}
+@media(max-width:355px){#bfb-panel .bfb-shortcuts button svg{display:none}#bfb-panel h2{font-size:16px}#bfb-panel .numgrid input[type=number]{width:48px}}
+`);
+
+  // src/ui/panel/quick-rule.ts
+  function samples() {
+    return queryAllRoots("[" + PROCESSED + "]", true).slice(0, 200).map(cachedCardInfo).filter((c) => c !== null);
+  }
+  function previewKeywords(lines, cards = samples()) {
+    const matcher = compileScopedKeywords(lines);
+    if (Object.values(matcher).every((m) => m.empty)) return "";
+    const found = cards.filter(
+      (c) => kwHit(matcher, "title", c.title) || kwHit(matcher, "up", c.up) || kwHit(matcher, "part", c.partition)
+    );
+    if (!cards.length) return "暂无可预览的卡片，后续加载时按规则匹配。";
+    const titles = found.slice(0, 3).map((c) => "· " + (c.title || c.up).slice(0, 48));
+    return [
+      `已识别的 ${cards.length} 张卡片中，${found.length} 张匹配，${found.filter((c) => isWhitelisted(c)).length} 张受白名单保护。`,
+      ...titles,
+      "仅作预览，未计入搜索豁免和联网条件。"
+    ].join("\n");
+  }
+  async function quickRule() {
+    const version2 = ruleVersion;
+    const current2 = watchConfig();
+    const cards = samples();
+    const result = await baseModal({ title: "添加本地规则" }, (box, submit, cancel) => {
+      box.insertAdjacentHTML(
+        "beforeend",
+        `<div class="bfb-quick">
+      <select aria-label="规则类型"><option value="title">屏蔽标题关键词</option>
+      <option value="up">屏蔽 UP 主</option><option value="allowUp">放行 UP 主</option></select>
+      <input aria-label="规则内容" class="bfb-modal-input" type="text" maxlength="120">
+      <div class="bfb-samples"></div><div class="bfb-modal-msg" aria-live="polite"></div>
+      <div class="bfb-modal-btns"><button class="bfb-modal-btn ghost">取消</button><button class="bfb-modal-btn">添加</button></div></div>`
+      );
+      const select = q(box, "select");
+      const input = q(box, "input");
+      const ok = q(box, ".bfb-modal-btn:last-child");
+      const message = q(box, ".bfb-modal-msg");
+      const suggestions = q(box, ".bfb-samples");
+      const render = () => {
+        const title = select.value === "title";
+        const text2 = input.value.trim();
+        input.placeholder = title ? "输入一个标题关键词" : "输入完整 UP 主名称或 UID";
+        ok.disabled = !text2;
+        if (!text2)
+          message.textContent = title ? "只匹配标题。正则和多条规则可在黑名单中添加。" : "纯数字按 UID 识别。放行 UP 主会影响这位作者的所有视频。";
+        else if (title) {
+          const preview = text2.startsWith("/") ? "" : previewKeywords(["title:" + text2], cards);
+          ok.disabled = !preview;
+          message.textContent = preview || "请输入普通关键词。正则请在黑名单中添加。";
+        } else {
+          const n = cards.filter((c) => /^\d+$/.test(text2) ? c.uid === text2 : lc(c.up) === lc(text2)).length;
+          message.textContent = `已识别的卡片中有 ${n} 张匹配该${/^\d+$/.test(text2) ? " UID" : "用户名"}。仅更改本地视频规则。`;
+        }
+      };
+      select.onchange = () => {
+        input.value = "";
+        suggestions.replaceChildren();
+        if (select.value !== "title") {
+          for (const name of [...new Set(cards.map((c) => c.up).filter(Boolean))].slice(0, 5)) {
+            const button = document.createElement("button");
+            button.textContent = name;
+            button.onclick = () => {
+              input.value = name;
+              render();
+            };
+            suggestions.append(button);
+          }
+        }
+        render();
+        input.focus();
+      };
+      input.oninput = render;
+      q(box, ".ghost").onclick = cancel;
+      ok.onclick = submit;
+      render();
+      return { focus: input, value: () => ok.disabled ? null : { type: select.value, text: input.value.trim() } };
+    });
+    if (!result) return;
+    if (!current2() || version2 !== ruleVersion) return toast("规则已变化，请重新预览", "warn");
+    const { type, text } = result;
+    if (type === "title") {
+      const value = "title:" + text;
+      if (isRuleDisabled("block.keywords", value)) return toast("该词已停用，请在黑名单中重新启用");
+      applyLocal([{ arr: CONFIG.block.keywords, value }], "已添加标题关键词 · " + text);
+    } else {
+      videoAction(/^\d+$/.test(text) ? { uid: text } : { up: text }, type === "up" ? "up" : "allowUp");
+    }
   }
 
   // src/ui/field/controls.ts
   function bindControl(root, id, obj, key, opts = {}) {
-    const el = root.querySelector("#" + id);
-    if (!el) return;
-    const isCheck = el instanceof HTMLInputElement && el.type === "checkbox";
-    if (isCheck) el.checked = !!obj[key];
-    else el.value = obj[key] != null ? String(obj[key]) : opts.number ? "0" : "";
-    el.onchange = () => {
+    const el2 = root.querySelector("#" + id);
+    if (!el2) return;
+    if (!el2.hasAttribute("aria-label")) {
+      const label = el2.closest(".switch")?.textContent?.trim() || el2.closest("tr")?.firstElementChild?.textContent;
+      if (label) el2.setAttribute("aria-label", label);
+    }
+    const isCheck = el2 instanceof HTMLInputElement && el2.type === "checkbox";
+    if (isCheck) el2.checked = !!obj[key];
+    else el2.value = obj[key] != null ? String(obj[key]) : opts.number ? "0" : "";
+    el2.onchange = () => {
       let v;
-      if (isCheck) v = el.checked;
-      else if (opts.number) v = (opts.int ? parseInt(el.value, 10) : parseFloat(el.value)) || 0;
-      else v = el.value;
+      if (isCheck) v = el2.checked;
+      else if (opts.number) v = (opts.int ? parseInt(el2.value, 10) : parseFloat(el2.value)) || 0;
+      else v = el2.value;
       obj[key] = v;
       saveConfig();
       if (opts.after) opts.after();
@@ -4124,26 +5418,28 @@
     if (!Array.isArray(v)) throw new Error("[bfb] 字段描述表的 key 不是名单数组: " + key);
     return v;
   }
-  function renderFields(host, defs) {
+  function renderFields(host2, defs) {
     defs.forEach((f) => {
       if (f.kind === "up") {
-        renderListField(host, {
+        renderListField(host2, {
           label: f.label,
           hint: f.hint,
-          placeholder: "输入 UP 名 或 UID（纯数字自动识别）",
-          inputTitle: "可一次粘贴多条，用逗号或换行分隔；纯数字按 UID，其余按 UP 名",
+          placeholder: "输入 UP 主名称或 UID",
+          inputTitle: "纯数字按 UID 识别，其他内容按 UP 主名称识别",
           model: upModel(CONFIG.block.upNames, CONFIG.block.uids, "block.upNames", "block.uids")
         });
         return;
       }
+      const path = `${f.scope === "allow" ? "allow" : "block"}.${f.key}`;
       const arr = listOf(f.scope === "allow" ? CONFIG.allow : CONFIG.block, f.key);
-      renderListField(host, {
+      renderListField(host2, {
         label: f.label,
         hint: f.hint,
         placeholder: f.placeholder,
+        fieldKey: f.key,
         isAllow: f.scope === "allow",
-        inputTitle: f.groupMode ? "输入一组标签，用空格或逗号分隔，表示同时含这些标签才拦" : "可一次粘贴多条，用逗号或换行分隔",
-        model: chipModel(arr, f.groupMode, `${f.scope === "allow" ? "allow" : "block"}.${f.key}`)
+        inputTitle: f.groupMode ? "用空格或逗号分隔同一组内的标签" : "可一次粘贴多条，用逗号或换行分隔",
+        model: f.key === "upNames" || f.key === "uids" ? personModel(arr, path, f.key === "uids") : chipModel(arr, f.groupMode, path)
       });
     });
   }
@@ -4151,90 +5447,199 @@
   // src/ui/panel/sections/base.ts
   var baseSection = {
     tab: "base",
-    render(host) {
+    render(host2, ctx) {
+      const status = document.createElement("section");
+      status.className = "sec overview";
+      status.innerHTML = `<label class="switch"><span class="status-icon">${glyph("shield")}</span>
+      <span><strong id="bfb-state">启用过滤</strong><small id="bfb-total"></small></span>
+      <input type="checkbox" id="bfb-enabled" aria-label="启用过滤"></label>`;
+      host2.appendChild(status);
+      const shortcuts = document.createElement("div");
+      shortcuts.className = "bfb-shortcuts";
+      shortcuts.innerHTML = `<button id="bfb-add">${glyph("plus")}添加规则</button>
+      <button id="bfb-library">${glyph("grid")}浏览预置规则</button>
+      <button id="bfb-manage">${glyph("list")}管理名单</button>`;
+      q(shortcuts, "#bfb-add").onclick = () => void quickRule();
+      q(shortcuts, "#bfb-library").onclick = () => ctx.go("tools", "#bfb-presets");
+      q(shortcuts, "#bfb-manage").onclick = () => ctx.go("black");
+      host2.appendChild(shortcuts);
+      const search = document.createElement("button");
+      search.className = "bfb-context";
+      search.id = "bfb-search-context";
+      search.onclick = () => ctx.go("api", "#bfb-search-mode");
+      host2.appendChild(search);
+      const recent = document.createElement("section");
+      recent.id = "bfb-recent";
+      recent.innerHTML = `<div class="recent-head">最近拦截<button>查看全部 ${glyph("arrow")}</button></div><div id="bfb-recent-list"></div>`;
+      q(recent, "button").onclick = () => ctx.go("tools", "#bfb-log-toggle");
+      host2.appendChild(recent);
       const sw = document.createElement("div");
-      sw.className = "sec";
+      sw.className = "sec preferences";
       sw.innerHTML = `
-      <div class="switch"><input type="checkbox" id="bfb-enabled"> 启用拦截</div>
-      <div class="switch"><input type="checkbox" id="bfb-review"> 🔍 审查模式（不隐藏，仅标记被拦视频并提供就地放行，便于核对）</div>
-      <div class="switch"><input type="checkbox" id="bfb-rclick"> 右键卡片弹出菜单（屏蔽、拉黑、加入白名单）</div>
-      <div class="switch"><input type="checkbox" id="bfb-hoverbtn"> 悬停卡片显示快捷「拉黑 / 不看这个」按钮</div>
-      <div class="switch"><input type="checkbox" id="bfb-collab"> 联合投稿一并拉黑合作者</div>
-      <div class="switch"><input type="checkbox" id="bfb-fuzzy"> 反绕过模糊匹配（「原 神」「原.神」同样拦截；隐形字符始终拦截）</div>
-      <div class="switch"><input type="checkbox" id="bfb-trad"> 简繁归一（规则写「原神」也能拦住繁体标题；单向繁→简）</div>
-      <div class="switch"><input type="checkbox" id="bfb-debug"> 调试模式（控制台逐卡打印拦截 / 放行原因；并在「工具 → 运行自检」里记录耗时）</div>
-      <div class="hint">所有开关与规则<b>即时生效</b>，无需保存。<b>审查模式</b>会让拦截层停止在数据层删项以便核对，切换后建议刷新页面。想让视频真正从推荐流消失请用<b>拉黑</b>。</div>`;
-      host.appendChild(sw);
-      bindControl(sw, "bfb-enabled", CONFIG, "enabled", {
+      <label>${glyph("sliders")} 浏览与操作</label>
+      <label class="switch">悬停快捷操作 <small>在卡片上直接屏蔽</small><input type="checkbox" id="bfb-hoverbtn"></label>
+      <label class="switch">审查模式 <small>标记命中，不隐藏</small><input type="checkbox" id="bfb-review"></label>
+      <label class="switch">右键菜单 <input type="checkbox" id="bfb-rclick"></label>
+
+      <label class="switch">简洁角标 <small>仅显示图标和命中次数</small><input type="checkbox" id="bfb-compact"></label>
+      <label class="switch">拉黑时包含联合投稿人 <input type="checkbox" id="bfb-collab"></label>
+      <div class="hint">开启审查模式后，刷新页面可查看新加载的匹配内容。</div>`;
+      host2.appendChild(sw);
+      const options = document.createElement("div");
+      options.className = "sec preferences";
+      options.innerHTML = `<label>匹配与调试</label>
+      <label class="switch">模糊匹配 <small>忽略空格和常见分隔符</small><input type="checkbox" id="bfb-fuzzy"></label>
+      <label class="switch">繁简归一 <input type="checkbox" id="bfb-trad"></label>
+      <label class="switch">调试模式 <small>记录判定与耗时</small><input type="checkbox" id="bfb-debug"></label>`;
+      bindControl(sw, "bfb-compact", CONFIG, "badgeCompact", { after: updateBadge });
+      bindControl(status, "bfb-enabled", CONFIG, "enabled", {
         after: () => {
           updateBadge();
           rescanAfterRuleChange();
         }
       });
-      bindControl(sw, "bfb-review", CONFIG, "reviewMode", { after: rescanAfterRuleChange });
-      bindControl(sw, "bfb-rclick", CONFIG, "rightClickBlock");
+      bindControl(sw, "bfb-review", CONFIG, "reviewMode", { after: () => {
+        rescanAfterRuleChange();
+        updateBadge();
+      } });
+      const scope = document.createElement("details");
+      scope.className = "bfb-scope";
+      const summary = document.createElement("summary");
+      scope.append(summary);
+      const syncPage = () => {
+        const current2 = pageType();
+        summary.textContent = "按页面设置 · 当前为" + current2;
+        search.hidden = current2 !== "搜索页";
+      };
+      host2.addEventListener("bfb-route", syncPage);
+      syncPage();
+      sw.querySelector("#bfb-rclick").parentElement.after(scope);
+      for (const page2 of PAGE_TYPES) {
+        const row = document.createElement("label");
+        row.className = "switch";
+        const select = document.createElement("select");
+        select.id = "bfb-right-" + page2;
+        select.setAttribute("aria-label", page2 + "右键菜单");
+        select.append(new Option("继承全局", "inherit"), new Option("启用", "on"), new Option("关闭", "off"));
+        row.append(page2, select);
+        scope.append(row);
+        bindControl(scope, select.id, CONFIG.rightClickPages, page2);
+      }
+      const syncScope = () => {
+        scope.hidden = !CONFIG.rightClickBlock;
+      };
+      bindControl(sw, "bfb-rclick", CONFIG, "rightClickBlock", { after: syncScope });
+      syncScope();
       bindControl(sw, "bfb-hoverbtn", CONFIG, "cardHoverBtn", { after: hideHoverBtn });
       bindControl(sw, "bfb-collab", CONFIG, "blacklistCollab");
-      bindControl(sw, "bfb-fuzzy", CONFIG, "fuzzyMatch", { after: rescanAfterRuleChange });
-      bindControl(sw, "bfb-trad", CONFIG, "tradNorm", { after: rescanAfterRuleChange });
-      bindControl(sw, "bfb-debug", CONFIG, "debug", {
+      bindControl(options, "bfb-fuzzy", CONFIG, "fuzzyMatch", { after: rescanAfterRuleChange });
+      bindControl(options, "bfb-trad", CONFIG, "tradNorm", { after: rescanAfterRuleChange });
+      bindControl(options, "bfb-debug", CONFIG, "debug", {
         after: () => {
           setTimingEnabled(CONFIG.debug);
           rescanAfterRuleChange();
         }
       });
       const ct = document.createElement("div");
-      ct.className = "sec";
-      ct.innerHTML = `
-      <label>卡片类型过滤</label>
-      <div class="switch"><input type="checkbox" id="bfb-ad"> 屏蔽广告 / 推广卡片</div>
-      <div class="switch"><input type="checkbox" id="bfb-live"> 屏蔽信息流中的直播推荐卡</div>
-      <div class="switch"><input type="checkbox" id="bfb-hotsearch"> 屏蔽搜索框热搜词</div>
-      <div class="hint">广告为自动识别，偶有误差，可在「屏蔽记录」核对。直播卡指信息流里指向直播间的推荐卡。</div>`;
-      host.appendChild(ct);
+      ct.className = "sec content-types";
+      ct.innerHTML = `<label>${glyph("grid")} 内容过滤</label>
+      <div class="type-grid">
+        <label class="switch">广告与推广<input type="checkbox" id="bfb-ad"></label>
+        <label class="switch">直播推荐<input type="checkbox" id="bfb-live"></label>
+        <label class="switch">番剧与影视<input type="checkbox" id="bfb-pgc"></label>
+        <label class="switch">课程<input type="checkbox" id="bfb-course"></label>
+        <label class="switch">专栏文章<input type="checkbox" id="bfb-article"></label>
+        <label class="switch">竖屏视频<input type="checkbox" id="bfb-vertical"></label>
+        <label class="switch">整宽推广卡<input type="checkbox" id="bfb-floorbadge"></label>
+        <label class="switch">搜索框热搜<input type="checkbox" id="bfb-hotsearch"></label>
+      </div>
+      <div class="hint">部分推广卡片只能整张隐藏。内容信息不完整时，可能无法识别视频类型。</div>`;
+      host2.appendChild(ct);
       bindControl(ct, "bfb-ad", CONFIG, "hideAd", { after: rescanAfterRuleChange });
       bindControl(ct, "bfb-live", CONFIG, "hideLiveCard", { after: rescanAfterRuleChange });
-      bindControl(ct, "bfb-hotsearch", CONFIG, "hideHotSearch", { after: applyHotSearchStyle });
+      bindControl(ct, "bfb-pgc", CONFIG, "hidePgc", { after: rescanAfterRuleChange });
+      bindControl(ct, "bfb-course", CONFIG, "hideCourse", { after: rescanAfterRuleChange });
+      bindControl(ct, "bfb-article", CONFIG, "hideArticle", { after: rescanAfterRuleChange });
+      bindControl(ct, "bfb-vertical", CONFIG, "hideVertical", { after: rescanAfterRuleChange });
+      bindControl(ct, "bfb-floorbadge", CONFIG, "hideFloorBadgeCard", { after: applyAllStyleHides });
+      bindControl(ct, "bfb-hotsearch", CONFIG, "hideHotSearch", { after: applyAllStyleHides });
+      const dyn = document.createElement("details");
+      dyn.className = "sec bfb-dyn-types";
+      const dsum = document.createElement("summary");
+      dsum.textContent = "动态类型过滤";
+      dyn.appendChild(dsum);
+      const dhint = document.createElement("div");
+      dhint.className = "hint";
+      dhint.textContent = "勾选要隐藏的动态类型，刷新动态页后生效。";
+      dyn.appendChild(dhint);
+      const dlist = document.createElement("div");
+      dlist.className = "bfb-dyn-list";
+      for (const [code, label] of Object.entries(DYNAMIC_TYPE_LABELS)) {
+        const row = document.createElement("label");
+        row.className = "switch";
+        row.style.fontWeight = "400";
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = code;
+        box.dataset.dtype = code;
+        box.checked = (Array.isArray(CONFIG.hideDynamicTypes) ? CONFIG.hideDynamicTypes : []).includes(code);
+        box.onchange = () => {
+          const set = new Set(Array.isArray(CONFIG.hideDynamicTypes) ? CONFIG.hideDynamicTypes : []);
+          if (box.checked) set.add(code);
+          else set.delete(code);
+          CONFIG.hideDynamicTypes = [...set];
+          saveConfig();
+          rescanAfterRuleChange();
+        };
+        row.title = code;
+        row.append(label, box);
+        dlist.appendChild(row);
+      }
+      dyn.appendChild(dlist);
+      host2.append(dyn, options);
     }
   };
 
   // src/ui/panel/sections/lists.ts
   var BLACK_FIELDS = [
-    { key: "keywords", label: "🎯 关键词", placeholder: "如：原神 或 /震惊.*竟然/", hint: "匹配标题、UP 主名、分区任一即拦截（纯本地）。普通词为包含匹配，/.../ 为正则。可加前缀限定字段：title: / up: / part:。按视频标签拦截请用下方「视频标签」。" },
-    { kind: "up", label: "UP 主", hint: "输入 UP 名 或 UID（纯数字自动识别为 UID）；可一次粘贴多条，用逗号或换行分隔。" },
-    { key: "bvids", label: "BV 号", placeholder: "如：BV1xx411c7XX", hint: "按视频 BV 号精确屏蔽单个视频。" },
-    { key: "partitions", label: "视频分区", placeholder: "如：资讯 或 /综艺|娱乐/", hint: "按视频分区（tname）屏蔽，网络拦截层判定最准。普通词为包含匹配，以 /.../ 包裹为正则。" }
+    { key: "keywords", label: "关键词", placeholder: "例如 旅行攻略", hint: "匹配标题、UP 主名或分区。仅匹配标题可用 title:旅行攻略。" },
+    { kind: "up", label: "UP 主", hint: "名称需完整。多位 UP 主可用逗号或换行分隔。" },
+    { key: "bvids", label: "BV 号", placeholder: "例如 BV1xx411c7XX", hint: "只屏蔽对应视频。" },
+    { key: "partitions", label: "视频分区", placeholder: "例如 数码", hint: "匹配分区名称，支持正则表达式。" }
   ];
   var API_CHIP_FIELDS = [
-    { key: "tags", label: "视频标签", placeholder: "如：原神 或 /鬼畜|二创/", hint: "匹配视频的完整标签（tag），需开启上方「精确过滤」。普通词为包含匹配，以 /.../ 包裹为正则。" },
-    { key: "dualTags", label: "组合标签", placeholder: "如：原神 鸣潮（空格分隔）", groupMode: true, hint: "同时含这一组里所有标签才屏蔽，专治对立引战内容；需开启「精确过滤」。" },
-    { key: "upBio", label: "UP 简介关键词", placeholder: "如：商务合作", hint: "匹配 UP 主个人简介，需开启「精确过滤」。" }
+    { key: "tags", label: "视频标签", placeholder: "例如 摄影", hint: "标签包含指定内容时屏蔽。需开启联网过滤。" },
+    { key: "dualTags", label: "组合标签", placeholder: "例如 旅行 摄影", groupMode: true, hint: "同时匹配组内所有标签才会屏蔽。需开启联网过滤。" },
+    { key: "upBio", label: "UP 主简介关键词", placeholder: "例如 商务合作", hint: "匹配作者简介。需开启联网过滤。" }
   ];
   var ALLOW_FIELDS = [
-    { scope: "allow", key: "keywords", label: "关键词", placeholder: "喜欢的题材", hint: "命中即永不隐藏（优先级最高）。作用于视频标题与 UP 主名；普通词为包含匹配，/.../ 为正则。" },
-    { scope: "allow", key: "upNames", label: "UP 主名", placeholder: "喜欢的 UP 主名", hint: "该 UP 的视频永不隐藏（按名称精确匹配）。" },
-    { scope: "allow", key: "uids", label: "UID", placeholder: "喜欢的 UP 的 UID（纯数字）", hint: "该 UP 的视频永不隐藏（按 UID 精确匹配，最可靠）。" }
+    { scope: "allow", key: "keywords", label: "关键词", placeholder: "例如 旅行攻略", hint: "匹配视频标题或 UP 主名，支持正则表达式。" },
+    { scope: "allow", key: "upNames", label: "UP 主名", placeholder: "例如 示例作者", hint: "按完整名称放行该作者的视频。" },
+    { scope: "allow", key: "uids", label: "UID", placeholder: "输入 UID", hint: "按 UID 放行该作者的视频，不受改名影响。" },
+    { scope: "allow", key: "bvids", label: "BV 号", placeholder: "例如 BV1xx411c7XX", hint: "只放行对应视频。" },
+    { scope: "allow", key: "tags", label: "视频标签", placeholder: "例如 摄影", hint: "需开启联网过滤。加载前已移除的视频无法按标签放行，请使用 BV 号。" },
+    { scope: "allow", key: "partitions", label: "视频分区", placeholder: "例如 数码", hint: "按分区名称放行，支持正则表达式。" }
   ];
   var blackListsSection = {
     tab: "black",
-    render: (host) => renderFields(host, BLACK_FIELDS)
+    render: (host2) => renderFields(host2, BLACK_FIELDS)
   };
   var apiListsSection = {
     tab: "api",
-    render: (host) => renderFields(host, API_CHIP_FIELDS)
+    render: (host2) => renderFields(host2, API_CHIP_FIELDS)
   };
   var allowListsSection = {
     tab: "allow",
-    render: (host) => renderFields(host, ALLOW_FIELDS)
+    render: (host2) => renderFields(host2, ALLOW_FIELDS)
   };
 
   // src/ui/panel/sections/advanced.ts
   var advancedSection = {
     tab: "api",
-    render(host) {
+    render(host2) {
       const num = document.createElement("div");
       num.className = "sec";
-      num.innerHTML = `<label>数值阈值</label>
+      num.innerHTML = `<label>数值范围</label><div class="stat">0 表示不限。任一项超出范围就会屏蔽。</div>
       <table class="numgrid">
         <tr><th></th><th>低于则屏蔽</th><th>高于则屏蔽</th></tr>
         <tr>
@@ -4253,8 +5658,8 @@
           <td><input type="number" id="bfb-dmax" min="0" step="1"><span class="u">秒</span></td>
         </tr>
       </table>
-      <div class="hint">留空或 0 = 该项不启用。三项<b>各自独立</b>，任一命中即屏蔽；同一行两端都填则表示「区间之外的屏蔽」。<br>⚠ <b>点赞数</b>需要额外说明：B 站的卡片上并不显示点赞数。信息流接口<b>有时</b>会带这个字段、有时不带（各接口不一，也会变），带的时候刷新后即可生效；<b>不带的时候这两条规则在信息流上是不生效的</b>。要让它们稳定生效，请打开下方的<b>「精确过滤」</b>——它会按需读取视频详情把点赞数补齐，对所有页面、包括已经显示出来的卡片都有效。当前接口到底给没给，看「工具 → 🩺 运行自检」里的「其中带点赞数 N」。</div>`;
-      host.appendChild(num);
+      <div class="hint">缺少点赞数据时跳过点赞条件。可开启联网过滤补充数据。</div>`;
+      host2.appendChild(num);
       const numOpts = { number: true, after: rescanAfterRuleChange };
       bindControl(num, "bfb-minviews", CONFIG.block, "minViews", numOpts);
       bindControl(num, "bfb-maxviews", CONFIG.block, "maxViews", numOpts);
@@ -4262,36 +5667,76 @@
       bindControl(num, "bfb-maxlikes", CONFIG.block, "maxLikes", { ...numOpts, int: true });
       bindControl(num, "bfb-dmin", CONFIG.block, "minDuration", { ...numOpts, int: true });
       bindControl(num, "bfb-dmax", CONFIG.block, "maxDuration", { ...numOpts, int: true });
+      const age = document.createElement("div");
+      age.className = "sec";
+      age.innerHTML = `<label>发布时间</label>
+      <div class="switch" style="font-weight:400">发布超过 <input type="number" id="bfb-maxage" min="0" step="1" style="width:64px"> 天则屏蔽</div>
+      <div class="switch" style="font-weight:400">发布不足 <input type="number" id="bfb-minage" min="0" step="1" style="width:64px"> 天则屏蔽</div>
+      <div class="hint">填 0 表示不限。没有发布时间的视频会跳过此条件。</div>`;
+      host2.appendChild(age);
+      bindControl(age, "bfb-maxage", CONFIG.block, "maxAgeDays", { ...numOpts, int: true });
+      bindControl(age, "bfb-minage", CONFIG.block, "minAgeDays", { ...numOpts, int: true });
       const spam = document.createElement("div");
       spam.className = "sec";
-      spam.innerHTML = `<label>营销号识别</label>
+      spam.innerHTML = `<label>低点赞率过滤</label>
       <div class="switch" style="font-weight:400">点赞率低于 <input type="number" id="bfb-spamratio" min="0" max="100" step="0.1" style="width:56px"> %
         <b>且</b> 播放量 ≥ <input type="number" id="bfb-spamviews" min="0" step="1" style="width:56px"> 万</div>
-      <div class="hint">两个条件<b>同时</b>成立才判为营销号——搬运号常表现为「高播放、极低赞」。填 0 不启用。它同样依赖点赞数，生效条件与上面那条一致。</div>`;
-      host.appendChild(spam);
+      <div class="hint">同时满足两个条件才会屏蔽。点赞率填 0 表示关闭。</div>`;
+      host2.appendChild(spam);
       bindControl(spam, "bfb-spamratio", CONFIG.block, "spamLikeRatio", numOpts);
       bindControl(spam, "bfb-spamviews", CONFIG.block, "spamMinViews", { ...numOpts, int: true });
       const feed = document.createElement("div");
       feed.className = "sec";
       feed.innerHTML = `<label>信息流加载</label>
-      <div class="switch"><input type="checkbox" id="bfb-boost"> 增大首页推荐每批加载数量</div>
-      <div class="hint">每批多取一些视频，删除命中项后信息流更饱满，下次加载生效。<br>⚠ B 站推荐接口大多已带 <b>WBI 签名</b>（签名覆盖全部参数），这类接口上本功能<b>不会生效</b>——脚本跳过改写而不是把请求改坏。</div>`;
-      host.appendChild(feed);
+      <label class="switch"><input type="checkbox" id="bfb-boost"> 增加首页每次加载的视频数量</label>
+      <div class="hint">从下次加载开始生效。部分页面不支持调整加载数量。</div>`;
+      host2.appendChild(feed);
       bindControl(feed, "bfb-boost", CONFIG, "boostFeedLoad");
+      const search = document.createElement("div");
+      search.className = "sec";
+      search.innerHTML = `<label>搜索页</label>
+      <div class="switch">结果过滤 <select id="bfb-search-mode" aria-label="搜索结果过滤">
+        <option value="global">沿用全局规则</option>
+        <option value="exempt">跳过与搜索词相同的标题关键词</option>
+        <option value="off">关闭搜索结果过滤</option>
+      </select></div>
+      <div class="hint">同词豁免仅适用于普通标题关键词。其他规则仍生效。</div>
+      <label class="switch"><input type="checkbox" id="bfb-search-strict"> 严格搜索 · 要求包含全部搜索词</label>
+      <div class="hint">关闭搜索结果过滤时，严格搜索也会暂停。更改后请刷新搜索页。</div>`;
+      host2.appendChild(search);
+      const syncSearch = () => {
+        q(search, "#bfb-search-strict").disabled = CONFIG.searchMode === "off";
+      };
+      bindControl(search, "bfb-search-mode", CONFIG, "searchMode", { after: () => {
+        syncSearch();
+        rescanAfterRuleChange();
+      } });
+      syncSearch();
+      bindControl(search, "bfb-search-strict", CONFIG, "searchStrict", { after: rescanAfterRuleChange });
       const api = document.createElement("div");
       api.className = "sec api";
       api.innerHTML = `
-      <label>🛰 精确过滤</label>
-      <div class="switch"><input type="checkbox" id="bfb-api"> <b>启用精确过滤</b></div>
-      <div class="hint">按需读取视频标签、UP 简介等数据来判断，命中时会略有延迟；不开启则完全不联网。</div>
+      <label>联网过滤</label>
+      <label class="switch"><input type="checkbox" id="bfb-api"> <b>启用联网过滤</b></label>
+      <div class="hint">按需向 B 站查询视频和 UP 主资料。订阅、名单导入和账号操作可单独联网。</div>
       <div id="bfb-api-body" style="margin-top:6px">
-        <div class="switch"><input type="checkbox" id="bfb-charging"> 屏蔽充电专属视频</div>
+        <label class="switch"><input type="checkbox" id="bfb-charging"> 屏蔽充电专属视频</label>
+        <label style="margin-top:10px">作者条件</label>
+        <div class="switch" style="font-weight:400">等级低于 <input type="number" id="bfb-up-level" min="0" max="6" style="width:48px"> 级</div>
+        <div class="switch" style="font-weight:400">粉丝低于 <input type="number" id="bfb-up-fans" min="0" step="100" style="width:72px"> 人</div>
+        <div class="switch" style="font-weight:400">注册不足 <input type="number" id="bfb-up-age" min="0" step="1" style="width:56px"> 天</div>
+        <div class="switch" style="font-weight:400">屏蔽条件
+          <select id="bfb-up-mode">
+            <option value="all">满足所有已设置的条件</option>
+            <option value="any">任一条件满足</option>
+          </select>
+        </div>
+        <div class="hint">填 0 表示不限。要求满足所有条件时，资料不全的作者会跳过。</div>
       </div>`;
-      host.appendChild(api);
+      host2.appendChild(api);
       const apiBody = q(api, "#bfb-api-body");
       const syncApiBody = () => {
-        apiBody.style.opacity = CONFIG.apiFilters ? "1" : ".4";
-        apiBody.style.pointerEvents = CONFIG.apiFilters ? "auto" : "none";
+        apiBody.hidden = !CONFIG.apiFilters;
       };
       bindControl(api, "bfb-api", CONFIG, "apiFilters", {
         after: () => {
@@ -4300,6 +5745,11 @@
         }
       });
       bindControl(api, "bfb-charging", CONFIG, "hideCharging", { after: rescanAfterRuleChange });
+      const upNum = { number: true, int: true, after: rescanAfterRuleChange };
+      bindControl(apiBody, "bfb-up-level", CONFIG.block, "minUpLevel", upNum);
+      bindControl(apiBody, "bfb-up-fans", CONFIG.block, "minUpFans", upNum);
+      bindControl(apiBody, "bfb-up-age", CONFIG.block, "minUpAgeDays", upNum);
+      bindControl(apiBody, "bfb-up-mode", CONFIG.block, "upProfileMode", { after: rescanAfterRuleChange });
       syncApiBody();
     }
   };
@@ -4307,32 +5757,45 @@
   // src/ui/panel/sections/comment.ts
   var commentSection = {
     tab: "comment",
-    render(host) {
+    render(host2) {
       const cmt = document.createElement("div");
       cmt.className = "sec";
       cmt.innerHTML = `
-      <label>💬 评论区过滤</label>
-      <div class="switch"><input type="checkbox" id="bfb-cmt"> <b>启用评论区过滤</b></div>
-      <div class="hint">仅在含评论的页面生效；以下规则与视频黑名单相互独立。</div>
+      <label>评论区过滤</label>
+      <label class="switch"><input type="checkbox" id="bfb-cmt"> <b>启用评论区过滤</b></label>
+      <div class="hint">评论与视频使用独立的过滤规则。</div>
+      <div class="switch" style="margin-top:6px;font-weight:400">右键菜单
+        <select id="bfb-cmt-rclick">
+          <option value="header">仅用户名、头像或时间</option>
+          <option value="alt">按住 Alt + 右键</option>
+          <option value="any">评论区任意位置</option>
+        </select>
+      </div>
+      <div class="hint">按住 Alt 键点击右键可临时打开评论菜单。</div>
       <div id="bfb-cmt-body" style="margin-top:6px">
-        <div class="switch" style="font-weight:400">评论者等级低于 <input type="number" id="bfb-cmt-level" min="0" max="6" style="width:56px"> 级则隐藏（0=不启用）</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-noface"> 隐藏 默认头像且非会员（疑似小号、水军）</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-bot"> 隐藏 AI 机器人发布的评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-callbot"> 隐藏 召唤 AI 的评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-ad"> 隐藏 带货 / 导流广告评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-callonly"> 隐藏 只含 @他人 的空评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-emoji"> 隐藏 纯表情评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-collapse"> 命中后折叠为一行（点击展开），而非直接隐藏</div>
-        <label style="margin-top:10px">⭐ 免过滤（白名单）</label>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-up"> UP 主的评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-pin"> 置顶评论</div>
-        <div class="switch"><input type="checkbox" id="bfb-cmt-me"> 我自己 / @我 的评论</div>
+        <div class="stat">匹配任一条件即过滤。填 0 或缺少数据时跳过该条件。</div>
+        <div class="switch" style="font-weight:400">评论者等级低于 <input type="number" id="bfb-cmt-level" min="0" max="6" style="width:56px"> 级</div>
+        <div class="switch" style="font-weight:400">评论正文少于 <input type="number" id="bfb-cmt-minwords" min="0" style="width:56px"> 字</div>
+        <div class="switch" style="font-weight:400">评论点赞低于 <input type="number" id="bfb-cmt-minlikes" min="0" style="width:56px"> 次</div>
+        <div class="switch" style="font-weight:400">无标点且至少 <input type="number" id="bfb-cmt-nopunct" min="0" style="width:56px"> 字</div>
+        <div class="switch" style="font-weight:400">评论回复数超过 <input type="number" id="bfb-cmt-replies" min="0" style="width:56px"> 条</div>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-senior"> 仅保留硬核会员评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-noface"> 过滤使用默认头像的非会员评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-bot"> 过滤 AI 机器人发布的评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-callbot"> 过滤召唤 AI 的评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-ad"> 过滤带货和导流广告</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-callonly"> 过滤仅含 @ 提及的评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-emoji"> 过滤纯表情评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-collapse"> 折叠匹配的评论，点击可展开</label>
+        <label style="margin-top:10px">优先放行</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-up"> UP 主的评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-pin"> 置顶评论</label>
+        <label class="switch"><input type="checkbox" id="bfb-cmt-me"> 我发布的或提到我的评论</label>
       </div>`;
-      host.appendChild(cmt);
+      host2.appendChild(cmt);
       const cmtBody = q(cmt, "#bfb-cmt-body");
       const syncCmtBody = () => {
-        cmtBody.style.opacity = CONFIG.comment.enabled ? "1" : ".4";
-        cmtBody.style.pointerEvents = CONFIG.comment.enabled ? "auto" : "none";
+        cmtBody.hidden = !CONFIG.comment.enabled;
       };
       bindControl(cmt, "bfb-cmt", CONFIG.comment, "enabled", {
         after: () => {
@@ -4340,7 +5803,13 @@
           rescanAfterRuleChange();
         }
       });
+      bindControl(cmt, "bfb-cmt-rclick", CONFIG, "rightClickCommentMode");
       bindControl(cmt, "bfb-cmt-level", CONFIG.comment, "minLevel", { number: true, int: true, after: rescanAfterRuleChange });
+      bindControl(cmt, "bfb-cmt-minwords", CONFIG.comment, "minWords", { number: true, int: true, after: rescanAfterRuleChange });
+      bindControl(cmt, "bfb-cmt-minlikes", CONFIG.comment, "minCmtLikes", { number: true, int: true, after: rescanAfterRuleChange });
+      bindControl(cmt, "bfb-cmt-nopunct", CONFIG.comment, "noPunctMinWords", { number: true, int: true, after: rescanAfterRuleChange });
+      bindControl(cmt, "bfb-cmt-replies", CONFIG.comment, "maxCmtReplies", { number: true, int: true, after: rescanAfterRuleChange });
+      bindControl(cmt, "bfb-cmt-senior", CONFIG.comment, "onlySenior", { after: rescanAfterRuleChange });
       bindControl(cmt, "bfb-cmt-noface", CONFIG.comment, "hideNoFace", { after: rescanAfterRuleChange });
       bindControl(cmt, "bfb-cmt-bot", CONFIG.comment, "hideBot", { after: rescanAfterRuleChange });
       bindControl(cmt, "bfb-cmt-callbot", CONFIG.comment, "hideCallBot", { after: rescanAfterRuleChange });
@@ -4352,97 +5821,141 @@
       bindControl(cmt, "bfb-cmt-pin", CONFIG.comment, "allowPin", { after: rescanAfterRuleChange });
       bindControl(cmt, "bfb-cmt-me", CONFIG.comment, "allowMe", { after: rescanAfterRuleChange });
       syncCmtBody();
-      renderListField(host, {
-        label: "🚫 评论关键词",
-        placeholder: "如：引战词 或 /.../",
-        hint: "评论正文命中即隐藏。普通词为包含匹配，/.../ 为正则。与视频关键词相互独立。",
+      renderListField(host2, {
+        label: "评论关键词",
+        placeholder: "例如 领取优惠券",
+        hint: "匹配评论正文，支持正则表达式。",
         model: chipModel(CONFIG.comment.keywords, false, "comment.keywords")
       });
-      renderListField(host, {
-        label: "🚫 评论用户名（精确）",
+      renderListField(host2, {
+        label: "评论者用户名",
         placeholder: "精确用户名",
-        hint: "按评论者用户名精确隐藏其评论。可在评论区右键用户名快捷加入。",
-        model: chipModel(CONFIG.comment.userNames, false, "comment.userNames")
+        hint: "匹配完整用户名。改名后可能失效。",
+        model: personModel(CONFIG.comment.userNames, "comment.userNames", false)
       });
-      renderListField(host, {
-        label: "🚫 用户名关键词",
-        placeholder: "如：营销 或 /.../",
-        hint: "按评论者昵称关键词隐藏。普通词为包含匹配，/.../ 为正则。",
+      renderListField(host2, {
+        label: "评论者 UID",
+        placeholder: "纯数字 UID",
+        hint: "按 UID 匹配，不受改名影响。",
+        model: personModel(CONFIG.comment.uids, "comment.uids", true)
+      });
+      renderListField(host2, {
+        label: "用户名关键词",
+        placeholder: "例如 领券",
+        hint: "匹配用户名中的文字，支持正则表达式。",
         model: chipModel(CONFIG.comment.userNameKeywords, false, "comment.userNameKeywords")
+      });
+      renderListField(host2, {
+        label: "评论者 UID 白名单",
+        fieldKey: "allowUids",
+        isAllow: true,
+        placeholder: "纯数字 UID",
+        hint: "优先放行此用户的评论。",
+        model: personModel(CONFIG.comment.allowUids, "comment.allowUids", true)
+      });
+      renderListField(host2, {
+        label: "评论者用户名白名单",
+        fieldKey: "allowNames",
+        isAllow: true,
+        placeholder: "精确用户名",
+        hint: "按完整用户名放行。建议优先使用 UID。",
+        model: personModel(CONFIG.comment.allowNames, "comment.allowNames", false)
       });
     }
   };
 
   // src/presets.ts
   var PRESET_LIBRARY = [
-    { cat: "游戏黑水", name: "库洛系(鸣潮/库洛)", desc: "鸣潮 / 库洛 / 战双 等相关词", rules: { keywords: ["库洛", "库洛游戏", "呜哇", "鸣潮", "战双", "战双帕弥什", "漂泊者", "漂泊神游", "寄生神游", "寄生社区"] } },
-    { cat: "引战", name: "引战话术", desc: "挑动对立的话术片段（已收敛正则、防误伤）", rules: { keywords: ["/接触wuwa后|大脑发生的异变/"] } },
-    { cat: "引战", name: "引战标签", desc: "抹黑 / 拉踩类标签（需开「精确过滤」才匹配标签）", rules: { tags: ["/米哈一儿|一哭|二抄|三自爆/"] } },
-    { cat: "标题党 / 营销", name: "标题党", desc: "震惊体 + 一口气看完", rules: { keywords: ["/(一口气|一次性|一天|分钟|分半|小时)(看完|带你看完|直接看完)/", "/震惊|竟然|万万没想到/"] } },
-    { cat: "标题党 / 营销", name: "营销号UP名", desc: "常见营销号账号名", rules: { keywords: ["今日话题", "话题酱", "今日知乎", "大型纪录片"] } },
-    { cat: "标题党 / 营销", name: "软传销", desc: "日入月入 / 为自己打工", rules: { keywords: ["/(日入|日赚|月入|月赚)\\d+/", "/(小时|内耗).+为自己打工/"] } },
-    { cat: "其它", name: "MBTI", rules: { keywords: ["/MBTI|[IE][SN][TF][JP]|I人|E人/"] } },
-    { cat: "其它", name: "梗视频", rules: { keywords: ["科目三", "猫meme", "/是什么梗|梗百科|大型[纪记]录片/"] } },
-    { cat: "其它", name: "含日语标题", rules: { keywords: ["/[ぁ-ヶ]/"] } }
+    {
+      cat: "标题夸张与诱导",
+      name: "夸张标题",
+      desc: "仅匹配标题。引用这些话的视频也可能匹配。",
+      rules: { keywords: ["title:震惊全网", "title:看完惊呆了", "title:不看后悔一辈子"] }
+    },
+    {
+      cat: "广告与推广",
+      name: "优惠推广",
+      desc: "仅匹配标题中的推广用语，也可能屏蔽优惠信息汇总。",
+      rules: { keywords: ["title:点击链接领券", "title:专属优惠码", "title:下单立减"] }
+    },
+    {
+      cat: "广告与推广",
+      name: "推广标签",
+      desc: "匹配含以下文字的视频标签。讨论商业推广的视频也可能匹配。",
+      rules: { tags: ["商业推广", "品牌推广"] }
+    },
+    {
+      cat: "营销话术",
+      name: "收益承诺",
+      desc: "仅匹配标题中的收益承诺，也可能屏蔽反诈提醒。",
+      rules: { keywords: ["title:零成本月入过万", "title:保底日赚", "title:躺赚过万"] }
+    }
   ];
 
   // src/ui/panel/sections/presets.ts
   var API_DIM_KEYS = ["tags", "dualTags", "upBio"];
   var presetsSection = {
     tab: "tools",
-    render(host, ctx) {
+    render(host2) {
       const preset = document.createElement("div");
       preset.className = "sec";
-      preset.innerHTML = '<label>预置规则库（点击加入对应黑名单，可叠加）</label><div class="hint">一键把整组规则加入「黑名单」（之后可在黑名单页增删）。需要持续更新的大名单请用「规则订阅」。</div><div id="bfb-presets"></div>';
-      host.appendChild(preset);
+      preset.innerHTML = '<label>预置规则库</label><div class="hint">添加前可预览。已有规则会跳过，停用状态保持不变。</div><div id="bfb-presets"></div>';
+      host2.appendChild(preset);
       const presetBox = q(preset, "#bfb-presets");
-      const applyPreset = (p2) => {
-        let n = 0;
-        for (const dim of Object.keys(p2.rules || {})) {
+      const applyPreset = async (group) => {
+        const version2 = ruleVersion;
+        const current2 = watchConfig();
+        const all = Object.entries(group.rules).flatMap(([dim, lines]) => {
           const arr = CONFIG.block[dim];
-          if (!Array.isArray(arr)) continue;
-          n += pushUnique(arr, p2.rules[dim].map((v) => String(v).trim()).filter(Boolean));
-        }
-        if (n) {
-          saveConfig();
-          rescanAfterRuleChange();
-        }
-        toast(n ? `已加入「${p2.name}」${n} 条` : `「${p2.name}」已全部存在`);
-        const needsApi = Object.keys(p2.rules || {}).some((d) => API_DIM_KEYS.includes(d));
-        if (needsApi && !CONFIG.apiFilters) {
-          confirmModal(`「${p2.name}」含需联网读取（标签、简介）的规则，需开启「精确过滤」才会生效。是否现在开启？`, {
-            title: "开启精确过滤",
-            okText: "开启"
-          }).then((ok) => {
-            if (ok) {
-              CONFIG.apiFilters = true;
-              saveConfig();
-              rescanAfterRuleChange();
-            }
-            ctx.rerender();
-          });
-        } else {
-          ctx.rerender();
-        }
+          return Array.isArray(arr) ? lines.map((value) => ({ arr, value })) : [];
+        });
+        const fresh = all.filter(({ arr, value }) => !arr.includes(value));
+        if (!fresh.length) return toast("这些规则已在名单中");
+        const needsApi = Object.keys(group.rules).some((d) => API_DIM_KEYS.includes(d));
+        const preview = group.rules.keywords ? previewKeywords(fresh.filter((item) => item.arr === CONFIG.block.keywords).map((item) => item.value)) : "标签需联网读取，无法提前统计。";
+        const consent = needsApi && !CONFIG.apiFilters;
+        const ok = await confirmModal(
+          [
+            group.desc,
+            `新增 ${fresh.length} 条，跳过 ${all.length - fresh.length} 条。`,
+            ...fresh.map((item) => "· " + item.value),
+            "",
+            preview,
+            consent ? "下一步需确认开启联网过滤。" : ""
+          ].join("\n"),
+          { title: "预览 · " + group.name, okText: consent ? "下一步" : "添加规则" }
+        );
+        if (!ok) return;
+        if (consent && !await confirmModal(
+          "开启后会按需查询 B 站视频和作者资料，已配置的联网条件也会生效。撤销新增规则不会关闭此开关。",
+          {
+            title: "开启联网过滤并添加规则？",
+            okText: "开启并添加"
+          }
+        ))
+          return;
+        if (!current2() || version2 !== ruleVersion) return toast("规则已变化，请重新预览", "warn");
+        if (consent) CONFIG.apiFilters = true;
+        applyLocal(fresh, `已添加「${group.name}」${fresh.length} 条规则`);
       };
       const byCat = {};
       PRESET_LIBRARY.forEach((pp) => (byCat[pp.cat] = byCat[pp.cat] || []).push(pp));
       Object.keys(byCat).forEach((cat) => {
         const cl = document.createElement("div");
-        cl.style.cssText = "font-size:12px;color:#6e6e6e;margin:8px 0 4px";
+        cl.style.cssText = "font-size:12px;color:var(--muted);margin:8px 0 4px";
         cl.textContent = cat;
         presetBox.appendChild(cl);
-        const bar = document.createElement("div");
-        bar.className = "toolbar";
+        const bar2 = document.createElement("div");
+        bar2.className = "toolbar";
         byCat[cat].forEach((pp) => {
           const btn = document.createElement("button");
           btn.className = "act ghost";
-          btn.textContent = "+ " + pp.name;
+          btn.textContent = pp.name + (Object.keys(pp.rules).some((d) => API_DIM_KEYS.includes(d)) ? " · 联网" : "") + " ›";
           if (pp.desc) btn.title = pp.desc;
-          btn.onclick = () => applyPreset(pp);
-          bar.appendChild(btn);
+          btn.onclick = () => void applyPreset(pp);
+          bar2.appendChild(btn);
         });
-        presetBox.appendChild(bar);
+        presetBox.appendChild(bar2);
       });
     }
   };
@@ -4450,14 +5963,14 @@
   // src/ui/panel/sections/regex-tester.ts
   var regexTesterSection = {
     tab: "tools",
-    render(host) {
+    render(host2) {
       const retest = document.createElement("div");
       retest.className = "sec";
-      retest.innerHTML = `<label>🧪 正则测试器（仅调试用，不影响规则）</label>
-      <div class="addrow"><input type="text" id="bfb-re-pat" placeholder="正则或普通词，如 /一口气.*看完/i"></div>
-      <div class="addrow" style="margin-top:6px"><input type="text" id="bfb-re-txt" placeholder="样例文本（粘贴一个标题试试）"></div>
-      <div class="hint" id="bfb-re-out" style="margin-top:6px">输入正则与样例文本，实时显示是否命中。/.../ 按正则，否则按普通词（包含即命中）。</div>`;
-      host.appendChild(retest);
+      retest.innerHTML = `<label>正则测试器</label>
+      <div class="addrow"><input type="text" id="bfb-re-pat" placeholder="输入关键词或正则，例如 /旅行|摄影/"></div>
+      <div class="addrow" style="margin-top:6px"><input type="text" id="bfb-re-txt" placeholder="输入测试文本"></div>
+      <div class="hint" id="bfb-re-out" style="margin-top:6px">测试不会修改现有规则。</div>`;
+      host2.appendChild(retest);
       const rePat = q(retest, "#bfb-re-pat");
       const reTxt = q(retest, "#bfb-re-txt");
       const reOut = q(retest, "#bfb-re-out");
@@ -4465,32 +5978,30 @@
         const pat = (rePat.value || "").trim();
         const txt = reTxt.value || "";
         if (!pat) {
-          reOut.textContent = "输入正则与样例文本，实时显示是否命中。";
+          reOut.textContent = "测试不会修改现有规则。";
           reOut.style.color = "";
           return;
         }
-        let re;
         const m = pat.match(/^\/(.*)\/([a-z]*)$/);
         const reject = m && regexRejectReason(m[1]);
         if (reject) {
-          reOut.textContent = `⚠ 这条正则会被规则引擎忽略（${reject}），加进名单也不会生效`;
+          reOut.textContent = `无法使用此正则，请修改后重试（${reject}）`;
           reOut.style.color = "#e67e22";
           return;
         }
-        try {
-          re = m ? new RegExp(m[1], m[2].includes("i") ? m[2] : m[2] + "i") : new RegExp(escapeRe(pat), "i");
-        } catch (e) {
-          reOut.textContent = "⚠ 正则语法错误：" + e.message;
+        const matcher = compileLines([pat]);
+        if (matcher.empty) {
+          reOut.textContent = m ? "正则语法错误，请检查表达式和标志。" : "归一后关键词为空，请更换关键词。";
           reOut.style.color = "#e74c3c";
           return;
         }
         if (!txt) {
-          reOut.textContent = `已就绪（${m ? "正则" : "普通词"}），输入样例文本看是否命中。`;
+          reOut.textContent = "请输入测试文本。";
           reOut.style.color = "";
           return;
         }
-        const hit = re.test(txt);
-        reOut.textContent = hit ? "✅ 命中" : "✗ 未命中";
+        const hit = textHit(txt, matcher);
+        reOut.textContent = hit ? "命中" : "未命中";
         reOut.style.color = hit ? "#1b7a3d" : "#6e6e6e";
       };
       rePat.oninput = runReTest;
@@ -4501,13 +6012,13 @@
   // src/ui/panel/sections/io.ts
   var ioSection = {
     tab: "tools",
-    render(host, ctx) {
+    render(host2, ctx) {
       const io = document.createElement("div");
       io.className = "sec";
-      io.innerHTML = `<label>规则配置导入 / 导出（备份、分享给他人）</label>
-      <div class="toolbar"><button class="act" id="bfb-export">⬇ 导出为文件</button><button class="act ghost" id="bfb-import">⬆ 从文件导入</button><button class="act ghost" id="bfb-export-sub">📤 导出为订阅名单</button></div>
-      <div class="hint">导出全部规则与开关（不含统计与个人偏好）；导入时规则取<b>并集</b>，开关以导入值为准。<br>「导出为订阅名单」生成订阅格式文件——传到公开 URL，别人填进「规则订阅」即可订阅并自动更新。</div>`;
-      host.appendChild(io);
+      io.innerHTML = `<label>导入与导出</label>
+      <div class="toolbar"><button class="act" id="bfb-export">导出为文件</button><button class="act ghost" id="bfb-import">从文件导入</button><button class="act ghost" id="bfb-export-sub">导出为订阅名单</button></div>
+      <div class="hint">导入会合并规则，按文件更新开关。导出不含统计和个人偏好。分享前请检查名单中的个人信息。</div>`;
+      host2.appendChild(io);
       q(io, "#bfb-export").onclick = () => {
         const blob = new Blob([exportConfig()], { type: "application/json" });
         const a = document.createElement("a");
@@ -4518,7 +6029,7 @@
         toast("已导出规则配置文件");
       };
       q(io, "#bfb-export-sub").onclick = () => {
-        promptModal("给这份名单起个标题（订阅者会看到）：", { title: "导出为订阅名单", placeholder: "如：抗黑潮公共名单", okText: "导出" }).then((input) => {
+        promptModal("仅导出本地视频黑名单中已启用的订阅规则。请输入名单标题。", { title: "导出为订阅名单", placeholder: "例如 旅行视频规则", okText: "导出" }).then((input) => {
           const title = (input || "").trim();
           if (input === null) return;
           const blob = new Blob([exportSubscription(title)], { type: "application/json" });
@@ -4527,7 +6038,7 @@
           a.download = `biliHoyoFairy-blocklist-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.json`;
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 2e3);
-          toast("已导出订阅名单文件，传到公开 URL 后即可被订阅", "success");
+          toast("已导出订阅名单，分享前请检查内容", "success");
         });
       };
       q(io, "#bfb-import").onclick = () => {
@@ -4541,11 +6052,14 @@
           r.onload = () => {
             try {
               const parsed = JSON.parse(String(r.result || ""));
-              const raw = parsed && parsed.config ? parsed.config : parsed;
+              if (parsed?.rules && !parsed.config)
+                return toast("这是订阅名单，请使用「规则订阅」或「批量处理名单」", "warn");
+              const raw = parsed?.config ?? parsed;
               if (!raw || typeof raw !== "object") throw new Error("bad");
               const incoming = sanitizeConfigInput(migrateConfig(raw));
               NON_PORTABLE.forEach((k) => delete incoming[k]);
               delete incoming.schemaVersion;
+              if (!Object.keys(incoming).length) return toast("未找到可导入的规则配置", "warn");
               const draft = structuredClone(CONFIG);
               mergeImport(draft, incoming);
               const okObj = (o) => o && typeof o === "object" && !Array.isArray(o);
@@ -4556,7 +6070,8 @@
               ctx.rerender();
               toast("已导入并合并规则配置");
             } catch (e) {
-              toast("导入失败：文件不是有效的配置 JSON");
+              if (e instanceof RangeError) return toast(e.message, "warn");
+              toast("无法读取文件，请选择有效的 JSON 配置文件", "error");
             }
           };
           r.readAsText(f);
@@ -4569,18 +6084,18 @@
   // src/ui/panel/sections/backups.ts
   var REASON_TEXT = {
     upgrade: "脚本升级前",
-    shrink: "⚠ 规则条数骤降前",
+    shrink: "规则大量减少前",
     restore: "恢复操作前"
   };
   var backupsSection = {
     tab: "tools",
-    render(host, ctx) {
+    render(host2, ctx) {
       const sec = document.createElement("div");
       sec.className = "sec";
-      sec.innerHTML = `<label>🗂 配置备份（自动，最近 5 份）</label>
-      <div class="hint">升级前、规则条数骤降前会自动存一份，供出岔子时回滚。本地兜底，<b>不能替代</b>「导出为文件」。</div>
+      sec.innerHTML = `<label>配置备份</label>
+      <div class="hint">升级、恢复配置或规则大量减少前，自动在脚本内保留最近 5 份备份。</div>
       <div id="bfb-bk-list" style="margin-top:6px"></div>`;
-      host.appendChild(sec);
+      host2.appendChild(sec);
       const listEl = q(sec, "#bfb-bk-list");
       const render = () => {
         const list = loadBackups();
@@ -4588,7 +6103,7 @@
         if (!list.length) {
           const e = document.createElement("div");
           e.className = "empty";
-          e.textContent = "（暂无备份。首次安装、或安装后还没升级过时是正常的）";
+          e.textContent = "暂无备份";
           listEl.appendChild(e);
           return;
         }
@@ -4603,7 +6118,7 @@
           row.appendChild(tx);
           const btn = document.createElement("button");
           btn.className = "log-undo";
-          btn.textContent = "↩恢复";
+          btn.textContent = "恢复";
           btn.title = "用这份备份覆盖当前配置（覆盖前会先把当前状态也备份一次）";
           btn.onclick = () => {
             confirmModal(
@@ -4612,11 +6127,11 @@
 备份时间：${when}
 含规则：${b.rules} 条
 
-当前配置会先被自动备份一次，所以这一步也是可撤销的。`,
-              { title: "恢复配置备份", okText: "恢复" }
+恢复前会自动备份当前配置。`,
+              { title: "恢复配置备份", okText: "恢复", danger: true }
             ).then((ok) => {
               if (!ok) return;
-              if (!restoreBackup(b)) return toast("恢复失败：这份备份的内容已损坏或被清理", "error");
+              if (!restoreBackup(b)) return toast("备份不可用，请选择其他备份", "error");
               rescanAfterRuleChange();
               updateBadge();
               ctx.rerender();
@@ -4633,53 +6148,113 @@
 
   // src/batch.ts
   function parseNameList(raw) {
-    const uids = [];
+    const text = raw.trim();
+    const uids = /* @__PURE__ */ new Set();
     const names = [];
-    const seen = /* @__PURE__ */ new Set();
-    const addUid = (u) => {
-      if (!seen.has(u)) {
-        seen.add(u);
-        uids.push(u);
-      }
+    const addUid = (uid) => {
+      if (!/^[1-9]\d*$/.test(uid)) throw new Error("UID 应为不带前导零的正整数");
+      uids.add(uid);
     };
-    String(raw || "").split(/[\s,，;；、]+/).forEach((tok) => {
-      const t = (tok || "").trim();
-      if (!t || t[0] === "!" || t[0] === "#") return;
-      let m;
-      if (m = t.match(/^uid:\s*(\d+)$/i)) addUid(m[1]);
-      else if (m = t.match(/^up:\s*(.+)$/i)) {
-        const nm = m[1].trim();
-        if (nm) names.push(nm);
-      } else if (/^\d{3,}$/.test(t)) addUid(t);
-      else names.push(t);
-    });
-    return { uids, names };
+    if (/^[{[]/.test(text)) {
+      let obj;
+      try {
+        obj = JSON.parse(text);
+      } catch {
+        throw new Error("无法解析名单，请检查 JSON 格式");
+      }
+      if (obj.config || obj.block) throw new Error("规则配置请用「导入与导出 → 从文件导入」");
+      const rules = obj.rules;
+      if (!rules || !Array.isArray(rules.uids) && !Array.isArray(rules.upNames) || Object.keys(rules).some((key) => key !== "uids" && key !== "upNames")) {
+        throw new Error("仅支持含 UID 或 UP 主名称的名单。完整订阅请用「规则订阅」");
+      }
+      for (const dim of ["uids", "upNames"]) {
+        const entries = rules[dim];
+        if (entries === void 0) continue;
+        if (!Array.isArray(entries)) throw new Error("名单字段应为字符串数组");
+        for (const value of entries) {
+          if (typeof value !== "string" || !value.trim()) throw new Error("名单条目应为非空字符串");
+          if (dim === "uids") addUid(value.trim());
+          else names.push(value.trim());
+        }
+      }
+    } else {
+      for (const rawLine of text.split(/[\r\n]+/)) {
+        const line = rawLine.trim().replace(/(?:^|[\s,，;；、])[!#].*$/, "").trim();
+        if (!line) continue;
+        if (/^[<{[]|^(?:kw|tag|bv|part|bio|title)\s*:/i.test(line))
+          throw new Error("请载入纯文本名单，完整订阅请用「规则订阅」");
+        for (const token of line.split(/[\s,，;；、]+/)) {
+          if (!token) continue;
+          if (/^uid:/i.test(token)) addUid(token.slice(4));
+          else if (/^up:/i.test(token)) {
+            if (token.length === 3) throw new Error("请在 up: 后紧接名称");
+            names.push(token.slice(3));
+          } else if (/^\d{3,}$/.test(token)) addUid(token);
+          else names.push(token);
+        }
+      }
+    }
+    return { uids: [...uids], names };
   }
 
   // src/ui/panel/sections/name-list.ts
   var nameListSection = {
     tab: "tools",
-    render(host, ctx) {
+    render(host2, ctx) {
       const listSec = document.createElement("div");
       listSec.className = "sec";
-      listSec.innerHTML = `<label>名单批量处理（粘贴 / 文件 / URL）</label>
-      <textarea id="bfb-list-input" class="bfb-listta" rows="4" placeholder="粘贴一批 UID 或 UP 名，空格、逗号、换行、分号均可分隔。&#10;纯数字识别为 UID，其余识别为 UP 名；也支持 uid:123、up:名字 前缀。"></textarea>
+      listSec.innerHTML = `<label>批量处理名单</label>
+      <textarea id="bfb-list-input" class="bfb-listta" rows="4" placeholder="输入 UID 或 UP 主名称，用空格、逗号、分号或换行分隔。&#10;至少 3 位纯数字视为 UID。短 UID 请加 uid:，数字名称请加 up:。"></textarea>
       <div class="toolbar" style="margin-top:6px">
-        <button class="act ghost" id="bfb-list-file">📁 从文件载入</button>
-        <button class="act ghost" id="bfb-list-url">🔗 从 URL 载入</button>
-        <button class="act ghost" id="bfb-list-account">⬇ 从账号黑名单导回</button>
+        <button class="act ghost" id="bfb-list-file">从文件载入</button>
+        <button class="act ghost" id="bfb-list-url">从网址载入</button>
+        <button class="act ghost" id="bfb-list-account">从账号黑名单导入</button>
       </div>
       <div class="toolbar" style="margin-top:6px">
         <button class="act" id="bfb-list-hide">仅屏蔽（本地）</button>
-        <button class="act ghost" id="bfb-list-block" style="color:#e74c3c">⛔ 拉黑（写账号黑名单）</button>
-        <button class="act ghost" id="bfb-list-stop" style="display:none;color:#e67e22">⏹ 停止</button>
+        <button class="act ghost" id="bfb-list-block">预览账号拉黑名单</button>
+        <button class="act ghost" id="bfb-list-stop" style="display:none;color:#e67e22">停止</button>
       </div>
-      <div class="hint">「仅屏蔽」只在本地隐藏；「拉黑」会写入账号黑名单，<b>不可一键撤销</b>。「从账号黑名单导回」把账号里已拉黑的人重新填进本地名单——账号那份才是权威。仅有名称无 UID 的条目降级为本地屏蔽。</div>
+      <div class="hint">支持纯文本和只含 rules.uids、rules.upNames 的 JSON。以 # 或 ! 开头的行会跳过。从账号导入只追加本地 UID。拉黑会写入账号黑名单，无法批量撤销。仅有名称时只在本地屏蔽。</div>
       <div id="bfb-list-status" class="stat" style="margin-top:6px;min-height:1.2em"></div>`;
-      host.appendChild(listSec);
+      host2.appendChild(listSec);
       const listTa = q(listSec, "#bfb-list-input");
       const listStatus = q(listSec, "#bfb-list-status");
-      const parseList = () => parseNameList(listTa.value);
+      const parseList = () => {
+        try {
+          const { uids, names } = parseNameList(listTa.value);
+          return { uids, names: [...new Set(names)] };
+        } catch (err) {
+          summary.textContent = String(err.message);
+          return null;
+        }
+      };
+      const summary = document.createElement("div");
+      summary.className = "stat";
+      summary.id = "bfb-list-summary";
+      summary.setAttribute("aria-live", "polite");
+      listTa.after(summary);
+      const preview = () => {
+        const parsed = parseList();
+        if (!parsed) return;
+        const { uids, names } = parsed;
+        summary.textContent = listTa.value.trim() ? `去重后 ${uids.length} 个 UID · ${names.length} 个名称。仅含名称的条目只在本地处理。` : "可粘贴名单，或从文件、网址载入。";
+      };
+      const append = (text) => {
+        const combined = listTa.value ? listTa.value + "\n" + text : text;
+        try {
+          const { uids, names } = parseNameList(text);
+          if (!uids.length && !names.length) throw new Error("未找到可载入的 UID 或名称");
+          parseNameList(combined);
+        } catch (err) {
+          return toast(err.message, "warn");
+        }
+        listTa.value = combined;
+        preview();
+        toast("已载入名单，请核对后操作");
+      };
+      listTa.oninput = preview;
+      preview();
       const addLocalMany = (uids, names) => {
         const n = pushUnique(CONFIG.block.uids, uids) + pushUnique(CONFIG.block.upNames, names);
         if (n) {
@@ -4696,19 +6271,16 @@
           const f = inp.files && inp.files[0];
           if (!f) return;
           const r = new FileReader();
-          r.onload = () => {
-            listTa.value = (listTa.value ? listTa.value + "\n" : "") + String(r.result || "");
-            toast("已载入文件内容到输入框，确认后点 仅屏蔽 / 拉黑");
-          };
+          r.onload = () => append(String(r.result || ""));
           r.readAsText(f);
         };
         inp.click();
       };
       q(listSec, "#bfb-list-url").onclick = () => {
-        promptModal("输入名单 URL（纯文本：每行一个 UID 或 UP 名）：", { title: "从 URL 载入", placeholder: "https://…", okText: "载入" }).then((input) => {
+        promptModal("输入纯文本名单的网址，每行一个 UID 或 UP 主名称。", { title: "从网址载入", placeholder: "https://…", okText: "载入" }).then((input) => {
           const url = (input || "").trim();
           if (!url) return;
-          if (!/^https?:\/\//i.test(url)) return toast("请输入有效的 http(s) URL", "warn");
+          if (!/^https?:\/\//i.test(url)) return toast("请输入有效的 HTTP 或 HTTPS 网址", "warn");
           toast("载入中…");
           const sent = gmRequest({
             method: "GET",
@@ -4716,8 +6288,7 @@
             timeout: 15e3,
             onload: (r) => {
               if (r.status >= 200 && r.status < 300 && r.responseText) {
-                listTa.value = (listTa.value ? listTa.value + "\n" : "") + r.responseText;
-                toast("已载入 URL 内容到输入框，确认后点 仅屏蔽 / 拉黑", "success");
+                append(r.responseText);
               } else toast("载入失败：HTTP " + r.status, "error");
             },
             onerror: () => toast("网络错误，载入失败", "error"),
@@ -4727,120 +6298,133 @@
         });
       };
       q(listSec, "#bfb-list-account").onclick = () => {
-        const btn = q(listSec, "#bfb-list-account");
-        btn.disabled = true;
+        const controls = listSec.querySelectorAll("button");
+        listSec.dataset.busy = "1";
+        controls.forEach((el2) => el2.disabled = true);
         listStatus.textContent = "正在读取账号黑名单…";
         importAccountBlacklist(
           (r) => {
-            btn.disabled = false;
+            delete listSec.dataset.busy;
+            controls.forEach((el2) => el2.disabled = false);
             if (!r) {
-              listStatus.textContent = "❌ 读取失败：可能未登录、网络异常或触发了风控，稍后再试。你的账号黑名单本身不受影响。";
-              toast("读取账号黑名单失败（未登录 / 网络 / 风控）", "error");
+              listStatus.textContent = "未导入。请确认登录账号未变化，并检查网络后重试。";
               return;
             }
             const dup = r.fetched - r.added;
-            listStatus.textContent = `✅ 账号黑名单共 ${r.total} 人，本次读到 ${r.fetched} 条，本地新增 ${r.added} 条` + (dup > 0 ? `（${dup} 条本地已有）` : "") + (r.truncated ? " ⚠ 达到单次读取上限，可能未读完，请再点一次继续" : "");
-            toast(r.added ? `已从账号黑名单导回 ${r.added} 条` : "本地名单已与账号黑名单一致", r.truncated ? "warn" : "success");
+            listStatus.textContent = `账号黑名单共 ${r.total} 人，本次读到 ${r.fetched} 条，本地新增 ${r.added} 条` + (dup > 0 ? `（${dup} 条本地已有）` : "") + (r.truncated ? "。未能读完，请稍后重试。" : "");
+            const result = listStatus.textContent;
+            toast(result, r.truncated ? "warn" : "success");
             ctx.rerender();
           },
           (done, total, paused) => {
-            listStatus.textContent = paused ? `⚠ 触发风控，已暂停约 ${Math.ceil(riskGuard.remaining() / 1e3)}s 后自动继续 · 已读 ${done}${total ? "/" + total : ""}` : `读取中 ${done}${total ? "/" + total : ""}…`;
+            listStatus.textContent = paused ? `请求受限，约  ${Math.ceil(riskGuard.remaining() / 1e3)}s 后自动继续 · 已读 ${done}${total ? "/" + total : ""}` : `读取中 ${done}${total ? "/" + total : ""}…`;
           }
         );
       };
       q(listSec, "#bfb-list-hide").onclick = () => {
-        const { uids, names } = parseList();
-        if (!uids.length && !names.length) return toast("没解析到有效的 UID / 名称");
+        const parsed = parseList();
+        if (!parsed) return toast(summary.textContent || "名单格式有误", "warn");
+        const { uids, names } = parsed;
+        if (!uids.length && !names.length) return toast("请输入 UID 或 UP 主名称");
         const n = addLocalMany(uids, names);
-        toast(`已本地屏蔽：新增 ${n} 条（解析到 UID ${uids.length} / 名称 ${names.length}）`);
+        toast(`本地屏蔽新增 ${n} 条，跳过 ${uids.length + names.length - n} 条`);
         ctx.rerender();
       };
-      q(listSec, "#bfb-list-block").onclick = () => {
-        const { uids, names } = parseList();
-        if (!uids.length && !names.length) return toast("没解析到有效的 UID / 名称");
-        const est = Math.ceil(uids.length * 1.3);
-        const nameTip = names.length ? `
-另有 ${names.length} 个只有名称（无 UID）→ 仅本地屏蔽，不写账号` : "";
-        const limitTip = uids.length > 200 ? "\n数量较多：账号黑名单有总量上限，且单日大批量操作更易触发风控，建议分批进行。" : "";
-        const run = () => {
-          const nLocal = addLocalMany([], names);
-          if (!uids.length) {
-            toast(`无 UID 可账号拉黑；已本地屏蔽 ${nLocal} 个名称`);
+      q(listSec, "#bfb-list-block").onclick = async () => {
+        const parsed = parseList();
+        if (!parsed) return toast(summary.textContent || "名单格式有误", "warn");
+        const { uids, names } = parsed;
+        if (!uids.length && !names.length) return toast("请输入 UID 或 UP 主名称");
+        const nameTip = names.length ? ` 另有 ${names.length} 个名称仅在本地屏蔽。` : "";
+        const limitTip = uids.length > 200 ? " 批量操作可能受限，建议分批处理。" : "";
+        const run = (uids2, valid) => {
+          const nLocal = uids2.length ? pushUnique(CONFIG.block.upNames, names) : addLocalMany([], names);
+          if (uids2.length && nLocal) saveConfig();
+          if (!uids2.length) {
+            toast(`本地屏蔽新增 ${nLocal} 条，跳过 ${names.length - nLocal} 条`);
             ctx.rerender();
             return;
           }
-          toast(`开始拉黑 ${uids.length} 个…执行期间请勿关闭面板`);
-          listStatus.textContent = `准备拉黑 ${uids.length} 个…`;
+          listStatus.textContent = `准备拉黑 ${uids2.length} 个…`;
           const stopBtn = q(listSec, "#bfb-list-stop");
-          const blockBtn = q(listSec, "#bfb-list-block");
+          const controls = listSec.querySelectorAll("button:not(#bfb-list-stop), textarea");
           const resetButtons = () => {
+            delete listSec.dataset.busy;
             stopBtn.style.display = "none";
             stopBtn.disabled = false;
-            stopBtn.textContent = "⏹ 停止";
-            blockBtn.disabled = false;
+            stopBtn.textContent = "停止";
+            controls.forEach((el2) => el2.disabled = false);
           };
+          listSec.dataset.busy = "1";
+          controls.forEach((el2) => el2.disabled = true);
+          stopBtn.style.display = "";
           const ctl = doBlacklistMany(
-            uids.map((u) => ({ uid: u, name: "" })),
+            uids2.map((u) => ({ uid: u, name: "" })),
             (r) => {
               resetButtons();
-              const failUids = r.failed.map((f) => f.uid);
-              const byCode = {};
-              r.failed.forEach((f) => {
-                const k = f.code == null ? "网络错误" : String(f.code);
-                byCode[k] = (byCode[k] || 0) + 1;
-              });
-              const failBreak = Object.entries(byCode).map(([c, n]) => `${REL_ERR[c] || (c === "网络错误" ? c : "code " + c)}×${n}`).join("、");
-              const head = r.cancelled ? `⏹ 已停止（已处理 ${r.done}/${r.total}）：` : `✅ 完成（共 ${r.total}）：`;
-              listStatus.innerHTML = `${head}<b>新拉黑 ${r.added}</b>` + (r.already ? ` · 此前已在黑名单 ${r.already}` : "") + (failUids.length ? ` · <b style="color:#e74c3c">失败 ${failUids.length}</b>（${escapeHtml(failBreak)}；已回填可重试）` : "") + (nLocal ? ` · 另本地屏蔽 ${nLocal} 名称` : "") + `<br><span style="color:#888">官方黑名单本次新增 = 新拉黑 ${r.added} 个（“已在黑名单”的不会再叠加；如仍对不上，多为风控/已满，开调试模式看控制台 code 明细）</span>`;
-              const remain = r.cancelled ? uids.slice(r.done) : [];
+              const failUids = r.failed.filter((f) => f.code != null).map((f) => f.uid);
+              listStatus.textContent = formatBlockResult(r) + (nLocal ? ` · 本地新增 ${nLocal} 个名称` : "") + (failUids.length || r.done < r.total ? "。已回填失败和未处理的 UID。" : "");
+              const remain = r.cancelled ? uids2.slice(r.done) : [];
               const refill = failUids.concat(remain);
-              listTa.value = refill.length ? refill.join("\n") : "";
-              toast(`${r.cancelled ? "已停止" : "完成"}：新拉黑 ${r.added}，已在黑名单 ${r.already}，失败 ${failUids.length}`);
-              ctx.refreshStats();
+              listTa.value = refill.map((uid) => uid.length < 3 ? "uid:" + uid : uid).join("\n");
+              preview();
+              toast(formatBlockResult(r), r.failed.length ? "warn" : "success");
+              ctx.rerender();
             },
             (pg) => {
-              listStatus.textContent = pg.paused ? `⚠ 触发风控，已暂停约 ${pg.wait}s 后自动继续 · 进度 ${pg.done}/${pg.total}（新拉黑 ${pg.added}，已在 ${pg.already}，失败 ${pg.fail}）` : `拉黑中 ${pg.done}/${pg.total} · 新拉黑 ${pg.added}${pg.already ? `，已在 ${pg.already}` : ""}${pg.fail ? `，失败 ${pg.fail}` : ""}…`;
+              listStatus.textContent = pg.paused ? `请求受限，约 ${pg.wait} 秒后继续 · 已处理 ${pg.done}/${pg.total}` : `拉黑中 ${pg.done}/${pg.total} · 新增 ${pg.added} · 已在黑名单 ${pg.already} · 失败或未知 ${pg.fail}`;
               ctx.refreshStats();
-            }
+            },
+            valid
           );
-          blockBtn.disabled = true;
-          stopBtn.style.display = "";
           stopBtn.onclick = () => {
             stopBtn.disabled = true;
             stopBtn.textContent = "停止中…";
-            listStatus.textContent = "停止中：等当前这一个完成后收尾…";
+            listStatus.textContent = "正在等待当前请求完成…";
             ctl.cancel();
           };
         };
-        if (uids.length) {
-          confirmModal(
-            `将把 ${uids.length} 个 UID 写入你的账号黑名单（限速约 ${est} 秒起，触发风控会自动暂停续传、耗时更久），不可一键撤销。${nameTip}${limitTip}
-
-执行期间请保持此页面打开，可随时点「停止」中断。`,
-            { title: "批量拉黑确认", okText: `拉黑 ${uids.length} 个`, danger: true }
-          ).then((ok) => {
-            if (ok) run();
-          });
-        } else {
-          run();
+        if (!uids.length) {
+          const current2 = watchConfig();
+          const confirmed = await confirmModal(
+            `这份名单只有 ${names.length} 个名称，没有可写入账号的 UID。要把这些名称加入本地视频黑名单吗？`,
+            { title: "仅含 UP 主名称", okText: "仅在本地屏蔽" }
+          );
+          if (!confirmed) return;
+          if (!current2()) return toast("规则已变化，请重新预览", "warn");
+          return run([], () => true);
         }
+        const plan = await prepareAccounts(uids.map((uid) => ({ uid, source: "导入名单" })), nameTip + limitTip);
+        if (plan && plan.valid()) run(plan.selected.map((t) => t.uid), plan.valid);
       };
     }
   };
 
   // src/ui/panel/sections/subscriptions.ts
+  var SUB_DIM_LABEL = {
+    uids: "UID",
+    upNames: "UP 主名称",
+    keywords: "关键词",
+    partitions: "分区",
+    tags: "视频标签",
+    upBio: "UP 主简介",
+    bvids: "BV 号"
+  };
+  function refreshSubscriptionList() {
+    document.querySelector("#bfb-sub-list")?.dispatchEvent(new Event("bfb-sub-sync"));
+  }
   var subscriptionsSection = {
     tab: "tools",
-    render(host) {
+    render(host2) {
       const subSec = document.createElement("div");
       subSec.className = "sec";
-      subSec.innerHTML = `<label>规则订阅（从 URL 自动拉取并合并黑名单）</label>
-      <div class="addrow"><input type="text" id="bfb-sub-url" placeholder="订阅 URL（JSON 或文本，如 GitHub raw）"></div>
+      subSec.innerHTML = `<label>规则订阅</label>
+      <div class="addrow"><input type="text" id="bfb-sub-url" placeholder="订阅网址（JSON 或纯文本）"></div>
       <div class="addrow" style="margin-top:6px"><input type="text" id="bfb-sub-name" placeholder="备注名（可选）"><button id="bfb-sub-add">添加</button></div>
-      <div class="hint">订阅只并入<b>黑名单</b>的 7 个维度，不影响白名单与开关，按声明周期自动刷新。想自己维护一份，用「工具 → 导出为订阅名单」。</div>
-      <div class="toolbar" style="margin-top:8px"><button class="act ghost" id="bfb-sub-refresh">🔄 全部刷新</button></div>
+      <div class="hint">定期访问订阅网址，更新屏蔽规则。白名单和开关保持不变。请只添加可信来源。</div>
+      <div class="toolbar" style="margin-top:8px"><button class="act ghost" id="bfb-sub-refresh">刷新全部订阅</button></div>
       <div id="bfb-sub-list" style="margin-top:8px"></div>`;
-      host.appendChild(subSec);
+      host2.appendChild(subSec);
       const subListEl = q(subSec, "#bfb-sub-list");
       const fmtSubTime = (t) => t ? new Date(t).toLocaleString() : "从未";
       const renderSubList = () => {
@@ -4850,14 +6434,14 @@
         if (!subs.length) {
           const e = document.createElement("div");
           e.className = "empty";
-          e.textContent = "（暂无订阅，添加 URL 后会显示在这里）";
+          e.textContent = "暂无订阅";
           subListEl.appendChild(e);
           return;
         }
         const findSub = (url) => (CONFIG.subscriptions || []).find((s) => s.url === url);
         subs.forEach((sub) => {
           const e = store[sub.url] || {};
-          const status = e.ok ? `✅ ${e.count || 0} 条 · ${fmtSubTime(e.lastSync)}` : e.error ? `⚠ ${e.error}` : "未同步";
+          const status = e.ok ? `${e.error ? "更新失败，沿用缓存（" + e.error + "）" : "已同步"} · ${e.count || 0} 条 · 上次成功 ${fmtSubTime(e.lastSync)}` : e.error ? `${e.error}` : "未同步";
           const row = document.createElement("div");
           row.className = "bfb-sub-row";
           row.innerHTML = `
@@ -4874,9 +6458,10 @@
           };
           q(row, ".sub-refresh").onclick = () => {
             toast("刷新中…");
-            syncSubscription(sub.url, (ok) => {
-              rescanAfterRuleChange();
-              renderSubList();
+            syncSubscription(sub.url, (ok, changed) => {
+              if (ok === null) return;
+              if (changed) rescanAfterRuleChange();
+              refreshSubscriptionList();
               toast(ok ? "已刷新" : "刷新失败");
             });
           };
@@ -4885,7 +6470,7 @@
               if (!ok) return;
               const i = (CONFIG.subscriptions || []).findIndex((s) => s.url === sub.url);
               if (i >= 0) CONFIG.subscriptions.splice(i, 1);
-              const st = loadSubStore();
+              const st = loadSubStore(true);
               delete st[sub.url];
               saveSubStore(st);
               saveConfig();
@@ -4893,16 +6478,46 @@
               renderSubList();
             });
           };
+          if (e.ok && e.rules) {
+            const det = document.createElement("details");
+            det.className = "bfb-sub-rules";
+            const sum = document.createElement("summary");
+            sum.textContent = "查看规则 / 单独停用";
+            det.appendChild(sum);
+            const box = document.createElement("div");
+            det.appendChild(box);
+            let built = false;
+            const buildRules = () => {
+              if (built) return;
+              built = true;
+              box.innerHTML = "";
+              for (const dim of SUB_DIMS) {
+                const arr = e.rules && e.rules[dim];
+                if (!Array.isArray(arr) || !arr.length) continue;
+                const path = subRulePath(sub.url, dim);
+                renderListField(box, {
+                  subscription: true,
+                  label: SUB_DIM_LABEL[dim] || dim,
+                  model: dim === "uids" || dim === "upNames" ? personModel(arr, path, dim === "uids") : chipModel(arr, false, path)
+                });
+              }
+            };
+            det.addEventListener("toggle", () => {
+              if (det.open) buildRules();
+            });
+            row.appendChild(det);
+          }
           subListEl.appendChild(row);
         });
       };
+      subListEl.addEventListener("bfb-sub-sync", renderSubList);
       renderSubList();
       q(subSec, "#bfb-sub-add").onclick = () => {
         const urlEl = q(subSec, "#bfb-sub-url");
         const nameEl = q(subSec, "#bfb-sub-name");
         const url = (urlEl.value || "").trim();
         const name = (nameEl.value || "").trim();
-        if (!/^https?:\/\//i.test(url)) return toast("请输入有效的 http(s) URL");
+        if (!/^https?:\/\//i.test(url)) return toast("请输入有效的 HTTP 或 HTTPS 网址");
         if ((CONFIG.subscriptions || []).some((s) => s.url === url)) return toast("该订阅已存在");
         CONFIG.subscriptions = CONFIG.subscriptions || [];
         CONFIG.subscriptions.push({ url, name, enabled: true });
@@ -4910,18 +6525,19 @@
         urlEl.value = "";
         nameEl.value = "";
         renderSubList();
-        toast("已添加，正在拉取…");
-        syncSubscription(url, (ok) => {
-          rescanAfterRuleChange();
-          renderSubList();
-          toast(ok ? "订阅已同步" : "拉取失败，请检查 URL");
+        toast("已添加，正在更新…");
+        syncSubscription(url, (ok, changed) => {
+          if (ok === null) return;
+          if (changed) rescanAfterRuleChange();
+          refreshSubscriptionList();
+          toast(ok ? "订阅已同步" : "更新失败，请检查订阅网址");
         });
       };
       q(subSec, "#bfb-sub-refresh").onclick = () => {
         toast("刷新全部订阅…");
-        refreshSubscriptions(true, (n) => {
-          renderSubList();
-          toast(`已刷新（${n} 条有更新）`);
+        refreshSubscriptions(true, (n, failed) => {
+          refreshSubscriptionList();
+          toast("刷新完成，" + n + " 个来源规则有变动，" + failed + " 个失败", failed ? "warn" : "success");
         });
       };
     }
@@ -4930,84 +6546,105 @@
   // src/ui/panel/sections/batch-block.ts
   var batchBlockSection = {
     tab: "tools",
-    render(host) {
+    render(host2, ctx) {
       const batch = document.createElement("div");
       batch.className = "sec";
       batch.innerHTML = `<label>批量拉黑</label>
-      <button class="act" id="bfb-batch-block" style="width:100%">⛔ 拉黑当前页所有已屏蔽的 UP</button>
-      <div class="hint">扫描本页所有被屏蔽的卡片并拉黑其 UP；无法获取 UID 的将通过 BV 号联网解析。此操作写入账号黑名单、不可一键撤销，执行前会二次确认。</div>`;
-      host.appendChild(batch);
-      q(batch, "#bfb-batch-block").onclick = () => {
-        const blocked = document.querySelectorAll("[" + ATTR_BLOCKED + "]");
-        if (!blocked.length) {
-          toast("当前页还没有被屏蔽的卡片，先用规则屏蔽再批量拉黑");
+      <button class="act" id="bfb-batch-block" style="width:100%">预览当前页已屏蔽的 UP 主</button>
+      <button class="act ghost" id="bfb-batch-stop" style="display:none;width:100%;margin-top:6px;color:#e67e22">停止</button>
+      <div class="hint">按当前规则核对本页拦截记录，跳过已放行的视频。缺少 UID 时会联网查询。确认后写入账号黑名单，可停止后续请求。</div>
+      <div id="bfb-batch-result" class="stat" style="margin-top:6px;min-height:1.2em"></div>`;
+      host2.appendChild(batch);
+      const btn = q(batch, "#bfb-batch-block");
+      const stopBtn = q(batch, "#bfb-batch-stop");
+      const resultEl = q(batch, "#bfb-batch-result");
+      const showResult = (r) => {
+        resultEl.textContent = formatBlockResult(r);
+        if (r.addedUids.length) {
+          const exp = document.createElement("button");
+          exp.className = "chip-act";
+          exp.style.marginLeft = "8px";
+          exp.textContent = `导出新增 ${r.addedUids.length} 个 UID`;
+          exp.title = "导出本次新拉黑的 UID，便于日后手动撤销或核对";
+          exp.onclick = () => {
+            const blob = new Blob([r.addedUids.join("\n") + "\n"], { type: "text/plain" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = `biliHoyoFairy-blacklisted-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.txt`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 2e3);
+          };
+          resultEl.appendChild(exp);
+        }
+      };
+      const runBlacklist = (all, valid) => {
+        const origLabel = btn.textContent || "";
+        btn.disabled = true;
+        stopBtn.style.display = "";
+        stopBtn.disabled = false;
+        stopBtn.textContent = "停止";
+        resultEl.textContent = "";
+        let ctl = null;
+        stopBtn.onclick = () => {
+          if (!ctl) return;
+          stopBtn.disabled = true;
+          stopBtn.textContent = "停止中…";
+          ctl.cancel();
+        };
+        ctl = doBlacklistMany(
+          all,
+          (r) => {
+            delete batch.dataset.busy;
+            btn.disabled = false;
+            btn.textContent = origLabel;
+            stopBtn.style.display = "none";
+            showResult(r);
+            toast(formatBlockResult(r), r.failed.length ? "warn" : "success");
+            ctx.rerender();
+          },
+          (pg) => {
+            btn.textContent = pg.paused ? `请求受限，暂停 ${pg.wait}s · ${pg.done}/${pg.total}` : `拉黑中 ${pg.done}/${pg.total}…`;
+          },
+          valid
+        );
+      };
+      btn.onclick = async () => {
+        if (!CONFIG.enabled || CONFIG.reviewMode) {
+          toast("请恢复拦截并退出审查模式后再操作", "warn");
           return;
         }
-        const direct = [];
-        const toResolve = [];
-        let noInfo = 0;
-        blocked.forEach((card) => {
-          const i = extractCardInfo(card);
-          const cu = !i.uid && i.bvid ? cachedUid(i.bvid) : "";
-          if (i.uid) direct.push({ uid: String(i.uid), name: i.up || "" });
-          else if (cu) direct.push({ uid: cu, name: i.up || "" });
-          else if (i.bvid) toResolve.push({ bvid: i.bvid, name: i.up || "" });
-          else noInfo++;
-        });
-        const est = direct.length + toResolve.length;
-        if (!est) {
-          toast(`本页 ${blocked.length} 张已屏蔽，但都拿不到 UID/BV，无法拉黑`);
-          return;
+        const items = networkCandidates().map((info) => ({ ...info, source: "已拦截" }));
+        for (const card of queryAllRoots("[" + ATTR_BLOCKED + "]", true)) {
+          const info = extractCardInfo(card, true);
+          const cached2 = cachedCardInfo(card);
+          if (!cached2 || cached2.bvid !== info.bvid || cached2.uid && cached2.uid !== info.uid) continue;
+          items.push({ ...info, source: "页面卡片", current: () => {
+            if (!card.isConnected || !card.hasAttribute(ATTR_BLOCKED)) return false;
+            const now = extractCardInfo(card, true);
+            return now.bvid === info.bvid && now.uid === info.uid;
+          } });
         }
-        const slowTip = toResolve.length ? `
-其中 ${toResolve.length} 位需联网解析 UID（稍慢）` : "";
-        const skipTip = noInfo ? `
-（${noInfo} 张信息不足已跳过）` : "";
-        const runBlacklist = (all) => {
-          const btn = q(batch, "#bfb-batch-block");
-          const origLabel = btn.textContent || "";
-          btn.disabled = true;
-          toast(`开始拉黑 ${all.length} 位…`);
-          doBlacklistMany(
-            all,
-            (r) => {
-              btn.disabled = false;
-              btn.textContent = origLabel;
-              toast(`批量拉黑完成：新拉黑 ${r.added}，已在黑名单 ${r.already}${r.failed.length ? `，失败 ${r.failed.length}（多为未登录/风控/已满）` : ""}`);
-              refreshPanelIfOpen();
-            },
-            (pg) => {
-              btn.textContent = pg.paused ? `⚠ 风控暂停 ${pg.wait}s · ${pg.done}/${pg.total}` : `拉黑中 ${pg.done}/${pg.total}…`;
-            }
-          );
+        const controller = new AbortController();
+        batch.dataset.busy = "1";
+        btn.disabled = true;
+        stopBtn.disabled = false;
+        stopBtn.style.display = "";
+        stopBtn.textContent = "取消解析";
+        const reset = () => {
+          delete batch.dataset.busy;
+          btn.disabled = false;
+          stopBtn.style.display = "none";
+          resultEl.textContent = "";
         };
-        const proceed = () => {
-          if (!toResolve.length) {
-            runBlacklist(direct);
-            return;
-          }
-          toast(`正在解析 ${toResolve.length} 个 UID…`);
-          const resolved = [];
-          let pending = toResolve.length;
-          toResolve.forEach((t) => {
-            fetchView(t.bvid, (d) => {
-              if (d && d.owner) resolved.push({ uid: String(d.owner.mid), name: d.owner.name || t.name });
-              if (CONFIG.blacklistCollab && d && Array.isArray(d.staff)) {
-                d.staff.forEach((s) => resolved.push({ uid: String(s.mid), name: s.name || "" }));
-              }
-              if (--pending === 0) runBlacklist(direct.concat(resolved));
-            });
-          });
+        stopBtn.onclick = () => {
+          controller.abort();
+          reset();
         };
-        confirmModal(`将拉黑当前页约 ${est} 位 UP。${slowTip}${skipTip}
-
-会写入账号黑名单且不可一键撤销。`, {
-          title: "批量拉黑确认",
-          okText: `拉黑约 ${est} 位`,
-          danger: true
-        }).then((ok) => {
-          if (ok) proceed();
-        });
+        resultEl.textContent = "正在核对作者和白名单…";
+        const plan = await prepareAccounts(items, "", controller.signal);
+        if (controller.signal.aborted) return;
+        if (!plan || !plan.valid()) return reset();
+        runBlacklist(plan.selected, plan.valid);
       };
     }
   };
@@ -5015,22 +6652,24 @@
   // src/ui/panel/sections/reset.ts
   var resetSection = {
     tab: "tools",
-    render(host, ctx) {
+    render(host2, ctx) {
       const tool = document.createElement("div");
       tool.className = "sec toolbar";
       tool.innerHTML = `<button class="act ghost" id="bfb-clearcount">清空计数 / 记录</button><button class="act ghost" id="bfb-reset">恢复默认</button>`;
-      host.appendChild(tool);
+      host2.appendChild(tool);
       q(tool, "#bfb-clearcount").onclick = () => {
         CONFIG.blockedCount = 0;
+        saveStats(true);
         setSessionBlocked(0);
         blockedLog.length = 0;
+        clearBlockedTargets();
         saveConfig();
         updateBadge();
         ctx.rerender();
         toast("已清空计数与本次记录");
       };
       q(tool, "#bfb-reset").onclick = () => {
-        confirmModal("确定恢复默认配置？现有规则将全部清空，不可撤销。", { title: "恢复默认", okText: "恢复默认", danger: true }).then((ok) => {
+        confirmModal("将清空本地规则和订阅，并重置所有设置。此操作不会更改 B 站账号黑名单，无法直接撤销。", { title: "恢复默认", okText: "恢复默认", danger: true }).then((ok) => {
           if (!ok) return;
           Object.assign(CONFIG, structuredClone(DEFAULT_CONFIG));
           saveConfig();
@@ -5041,34 +6680,121 @@
     }
   };
 
+  // src/ui/panel/sections/help.ts
+  var topics = [
+    [
+      "syntax",
+      "规则语法",
+      [
+        "普通关键词匹配包含该词的内容。多条规则可用换行或逗号分隔。",
+        "视频黑名单中的关键词默认匹配标题、UP 主名和分区。可用前缀限定范围，例如 title:旅行攻略、up:示例作者、part:数码。",
+        "正则表达式用斜线包围，例如 /旅行|摄影/。可在「工具 → 正则测试器」试用。含逗号的正则请单独写一行。",
+        "组合标签用空格分隔，例如「旅行 摄影」。同一视频需同时匹配组内全部标签。"
+      ]
+    ],
+    [
+      "priority",
+      "匹配优先级",
+      [
+        "视频白名单优先于视频屏蔽规则。只想放行一条视频时，使用 BV 号。放行 UP 主会影响该作者的全部视频。",
+        "评论有独立的名单和过滤条件。放行视频作者不会同时放行其评论。",
+        "严格搜索要求包含所有搜索词。同词豁免只跳过与搜索词相同的普通标题关键词，其他条件仍生效。"
+      ]
+    ],
+    [
+      "network",
+      "联网说明",
+      [
+        "联网过滤按需查询 B 站的视频标签、点赞数和作者资料，也可补全 UID 对应的名称。缺少数据时会跳过相关条件。",
+        "视频标签需要加载后才能获取。若视频已在加载前被移除，标签白名单无法恢复该条结果，请使用 BV 号放行。",
+        "订阅会定期访问已添加的地址。从网址载入名单、查询投稿人和账号操作也会联网，不受联网过滤开关控制。"
+      ]
+    ],
+    [
+      "account",
+      "账号操作",
+      [
+        "本地屏蔽仅修改脚本名单。确认拉黑后会写入 B 站账号黑名单，并添加本地视频屏蔽。评论入口还会添加本地评论屏蔽。",
+        "未登录、请求失败或结果未知时，仍会在本地屏蔽已处理用户的视频。无法确认结果时请先核对账号黑名单。停止只取消未开始的请求。",
+        "本页仅可用同一账号逐人撤销近期新增的拉黑，刷新后请到 B 站管理。撤销会保留原有、删后重加的规则和评论屏蔽。",
+        "从账号黑名单导入只追加本地 UID，不会删除本地规则或更改账号。"
+      ]
+    ],
+    [
+      "faq",
+      "常见问题",
+      [
+        "视频为什么还在？请检查是否开启了审查模式、命中白名单，或在搜索页关闭了过滤。",
+        "如何找回视频？在「最近拦截」点击标题，或选择放行。加载前移除的视频下次加载时才会重新判断，不保证再次推荐。",
+        "如何临时隐藏？右键选择「仅隐藏这张」，不会添加规则。要持续屏蔽，请选择「屏蔽此视频」。",
+        "如何排查问题？在「工具 → 运行状态」刷新检查。反馈时可附上脚本版本和复现步骤，请勿附带私人名单或账号信息。"
+      ]
+    ]
+  ];
+  var helpSection = {
+    tab: "tools",
+    render(host2, ctx) {
+      for (const [key, title, paragraphs] of topics) {
+        const item = document.createElement("details");
+        item.id = "bfb-help-" + key;
+        item.className = "sec bfb-help";
+        const heading = document.createElement("summary");
+        heading.textContent = title;
+        item.append(heading);
+        for (const text of paragraphs) {
+          const p = document.createElement("p");
+          p.textContent = text;
+          item.append(p);
+        }
+        host2.append(item);
+      }
+      for (const [tab, key, title] of [
+        ["black", "syntax", "规则语法"],
+        ["allow", "priority", "匹配优先级"],
+        ["api", "network", "联网说明"],
+        ["comment", "priority", "匹配优先级"]
+      ]) {
+        const button = document.createElement("button");
+        button.textContent = title;
+        button.className = "bfb-help-link";
+        button.onclick = () => ctx.go("tools", "#bfb-help-" + key);
+        const group = ctx.groups[tab];
+        (group.querySelector(".grp-tip") || group).append(button);
+      }
+    }
+  };
+
   // src/ui/panel/sections/health.ts
   var healthSection = {
     tab: "tools",
-    render(host) {
+    render(host2) {
       const sec = document.createElement("div");
       sec.className = "sec";
-      sec.innerHTML = `<label>🩺 运行自检 <button class="act ghost" id="bfb-health-refresh" style="float:right">刷新</button></label>
-      <div class="stat" id="bfb-health-sum"></div>
-      <div id="bfb-health-warn" style="margin-top:6px"></div>
-      <div id="bfb-health-timing" style="margin-top:6px"></div>`;
-      host.appendChild(sec);
-      const sumEl = q(sec, "#bfb-health-sum");
-      const warnEl = q(sec, "#bfb-health-warn");
-      const timeEl = q(sec, "#bfb-health-timing");
+      sec.innerHTML = `<label>运行状态 <button class="act ghost" id="bfb-health-refresh" style="float:right">刷新</button></label>
+      <div id="bfb-health-sum" class="bfb-health-state" role="status"></div>
+      <div id="bfb-health-warn" class="hint"></div>
+      <details><summary>详细信息</summary><div id="bfb-health-timing" class="stat"></div></details>`;
+      host2.appendChild(sec);
+      const sum = q(sec, "#bfb-health-sum");
       const refresh = () => {
-        sumEl.textContent = healthSummary();
-        const t = timingReport();
-        timeEl.innerHTML = t.length ? '<label style="margin-top:8px">⏱ 耗时采样（调试模式）</label>' + t.map((x) => `<div class="stat">${escapeHtml(x)}</div>`).join("") + '<div class="hint">「共」是累计，「峰」是单次最慢——卡顿看峰值，写放大看次数。关闭调试模式即清零。</div>' : "";
         const b = CONFIG.block;
-        const likeWarn = likesDataWarning(b.minLikes > 0 || b.maxLikes > 0 || b.spamLikeRatio > 0);
-        const w = healthReport().concat(likeWarn && !CONFIG.apiFilters ? [likeWarn] : []);
-        if (w.length) {
-          warnEl.innerHTML = w.map((x) => `<div class="hint" style="color:#e74c3c">⚠ ${escapeHtml(x)}</div>`).join("");
-          return;
-        }
-        const notes = healthNotes();
-        warnEl.innerHTML = notes.length ? notes.map((x) => `<div class="hint">ℹ ${escapeHtml(x)}</div>`).join("") : '<div class="hint" style="color:#1b7a3d">✅ 拦截层与 DOM 层均工作正常</div>';
+        const needsLikes = !CONFIG.apiFilters && (b.minLikes > 0 || b.maxLikes > 0 || b.spamLikeRatio > 0);
+        const { title, tips } = filterStatus(CONFIG.enabled, needsLikes);
+        sum.textContent = title;
+        sum.classList.toggle("limited", title === "部分功能受限");
+        q(sec, "#bfb-health-warn").textContent = tips.join(" ");
+        const times = timingReport();
+        const lines = [healthSummary(), ...healthNotes(), ...times.length ? ["调试耗时", ...times] : []];
+        q(sec, "#bfb-health-timing").replaceChildren(
+          ...lines.map((text) => {
+            const row = document.createElement("p");
+            row.textContent = text;
+            return row;
+          })
+        );
       };
+      host2.addEventListener("bfb-show", refresh);
+      host2.addEventListener("bfb-route", refresh);
       q(sec, "#bfb-health-refresh").onclick = refresh;
       refresh();
     }
@@ -5089,7 +6815,7 @@
     const inactive = [];
     const disabled = [];
     for (const r of refs) {
-      if (!r.own || stats[r.key]) continue;
+      if (stats[r.key]) continue;
       if (r.disabled) disabled.push(r);
       else if (!r.active) inactive.push(r);
       else if (ready2) dead.push(r);
@@ -5116,54 +6842,54 @@
   var DEAD_N = 50;
   var ruleHealthSection = {
     tab: "tools",
-    render(host, ctx) {
+    render(host2, ctx) {
       const sec = document.createElement("div");
       sec.className = "sec";
-      sec.innerHTML = `<label>🩹 规则体检 <button class="act ghost" id="bfb-rh-refresh" style="float:right">刷新</button></label>
+      sec.innerHTML = `<label>规则分析 <button class="act ghost" id="bfb-rh-refresh" style="float:right">刷新</button></label>
       <div class="stat" id="bfb-rh-since"></div>
       <div class="stat" id="bfb-rh-hot" style="margin-top:4px"></div>
       <div id="bfb-rh-dead" style="margin-top:6px"></div>`;
-      host.appendChild(sec);
+      host2.appendChild(sec);
       const sinceEl = q(sec, "#bfb-rh-since");
       const hotEl = q(sec, "#bfb-rh-hot");
       const deadEl = q(sec, "#bfb-rh-dead");
       const render = () => {
         pruneRuleStats();
         const h = ruleHealth();
-        sinceEl.textContent = h.days ? `已观察 ${h.days} 天，共 ${Object.keys(CONFIG.ruleStats || {}).length} 条规则有过命中` : "尚未积累命中数据（拦到第一个视频后开始统计）";
-        hotEl.innerHTML = h.hot.length ? "最常命中：" + h.hot.slice(0, HOT_N).map((x) => `<span title="命中越多越可能写得过宽">${escapeHtml(x.key)}×${x.n}</span>`).join("  ") : "";
+        sinceEl.textContent = h.days ? `已统计 ${h.days} 天。仅记录实际命中的原因，同一规则的命中合并计算。` : "暂无命中数据。首次命中后开始统计。";
+        hotEl.innerHTML = h.hot.length ? "常见命中原因　" + h.hot.slice(0, HOT_N).map((x) => `<span title="累计命中次数">${escapeHtml(displayReason(x.key))}×${x.n}</span>`).join("  ") : "";
         hotEl.style.display = h.hot.length ? "" : "none";
         deadEl.innerHTML = "";
         if (h.disabled.length) {
           const n = document.createElement("div");
           n.className = "hint";
-          n.textContent = `⏸ ${h.disabled.length} 条规则被你停用中（仍在名单里，不参与匹配）：${h.disabled.map((r) => r.line).join("、")}`;
+          n.textContent = `已停用 ${h.disabled.length} 条规则 · ${h.disabled.map((r) => r.line).join("、")}`;
           deadEl.appendChild(n);
         }
         if (h.inactive.length) {
           const n = document.createElement("div");
           n.className = "hint";
-          n.textContent = `ℹ ${h.inactive.length} 条标签 / 简介类规则当前不会生效（「精确过滤」未开启），不计入下面的统计。`;
+          n.textContent = `${h.inactive.length} 条规则需要开启联网过滤或评论过滤，暂不计入分析。`;
           deadEl.appendChild(n);
         }
         if (!h.ready) {
           const n = document.createElement("div");
           n.className = "hint";
-          n.textContent = h.days ? `观察满 ${OBSERVE_DAYS} 天后（还差 ${OBSERVE_DAYS - h.days} 天）才会列出「从未命中」的规则——时间太短，谁都还没命中。` : `观察满 ${OBSERVE_DAYS} 天后会在这里列出「从未命中」的规则。`;
+          n.textContent = h.days ? `再过 ${OBSERVE_DAYS - h.days} 天显示未命中的规则。` : `统计满 ${OBSERVE_DAYS} 天后显示未命中的规则。`;
           deadEl.appendChild(n);
           return;
         }
         if (!h.dead.length) {
           const n = document.createElement("div");
           n.className = "hint";
-          n.style.color = "#1b7a3d";
-          n.textContent = `✅ ${OBSERVE_DAYS} 天内每条规则都命中过，没有明显的死规则。`;
+          n.style.color = "var(--muted)";
+          n.textContent = "当前没有需要检查的未命中规则。";
           deadEl.appendChild(n);
           return;
         }
         const title = document.createElement("div");
         title.className = "hint";
-        title.textContent = `⚠ ${h.dead.length} 条规则在这 ${h.days} 天里一次都没命中，可能是写错了、或对象已经不发这类内容了：`;
+        title.textContent = `${h.dead.length} 条规则尚未记录到命中。新增规则的统计时间可能较短。`;
         deadEl.appendChild(title);
         const list = document.createElement("div");
         list.style.cssText = "max-height:180px;overflow:auto;overscroll-behavior:contain;margin-top:4px;font-size:12px";
@@ -5175,48 +6901,60 @@
           tx.innerHTML = `<span class="log-rs">[${escapeHtml(r.dim)}]</span> ${escapeHtml(r.line)}`;
           tx.title = r.line;
           row.appendChild(tx);
+          if (r.subUrl) {
+            const sub = document.createElement("span");
+            sub.className = "log-src";
+            sub.textContent = "订阅";
+            sub.title = "可单独停用。请在规则订阅中管理来源。";
+            row.appendChild(sub);
+          }
           const off = document.createElement("button");
           off.className = "log-pass";
-          off.textContent = "⏸停用";
-          off.title = "暂时停用这条规则（保留在名单里，随时可在对应名单里重新启用）";
+          off.textContent = "停用";
+          off.title = r.subUrl ? "停用此订阅规则" : "停用此规则";
           off.onclick = () => {
-            toggleRuleDisabled("block." + r.field, r.line);
-            toast(`已停用规则：${r.line}（在「${r.dim}」名单里可重新启用）`);
+            toggleRuleDisabled(rulePathOf(r), r.line);
+            toast(`已停用规则 · ${r.line}`);
             ctx.rerender();
           };
           row.appendChild(off);
-          const del = document.createElement("button");
-          del.className = "log-pass";
-          del.textContent = "✂删";
-          del.title = "从名单中删除这条规则";
-          del.onclick = () => {
-            confirmModal(`将从「${r.dim}」名单中删除这条规则：
+          if (!r.subUrl) {
+            const del = document.createElement("button");
+            del.className = "log-pass";
+            del.textContent = "删除";
+            del.title = "从名单中删除这条规则";
+            del.onclick = () => {
+              const current2 = watchConfig();
+              confirmModal(`将从「${r.dim}」名单中删除这条规则：
 ${r.line}`, {
-              title: "删除规则",
-              okText: "删除",
-              danger: true
-            }).then((ok) => {
-              if (!ok) return;
-              const arr = CONFIG.block[r.field];
-              const at = arr.indexOf(r.line);
-              removeFromList(arr, r.line);
-              toast(`已删除规则：${r.line}`, "info", {
-                label: "撤销",
-                onClick: () => {
-                  restoreToList(arr, r.line, at);
-                  ctx.rerender();
-                }
+                title: "删除规则",
+                okText: "删除",
+                danger: true
+              }).then((ok) => {
+                if (!ok) return;
+                const arr = ruleListOf(r);
+                const at = arr.indexOf(r.line);
+                if (!current2() || at < 0 || !removeFromList(arr, r.line)) return toast("规则已变化，请重新核对");
+                const stillRemoved = watchConfig();
+                toast(`已删除规则：${r.line}`, "info", {
+                  label: "撤销",
+                  onClick: () => {
+                    if (!stillRemoved()) return toast("规则已变化，请重新核对");
+                    restoreToList(arr, r.line, at);
+                    ctx.rerender();
+                  }
+                });
+                ctx.rerender();
               });
-              ctx.rerender();
-            });
-          };
-          row.appendChild(del);
+            };
+            row.appendChild(del);
+          }
           list.appendChild(row);
         });
         if (h.dead.length > DEAD_N) {
           const more = document.createElement("div");
           more.className = "hint";
-          more.textContent = `⋯ 另有 ${h.dead.length - DEAD_N} 条未列出（共 ${h.dead.length} 条）。UID 类规则数量大时这很正常——它们只是还没轮到被推荐，不代表写错了。`;
+          more.textContent = `仅显示前 ${DEAD_N} 条，共 ${h.dead.length} 条。`;
           list.appendChild(more);
         }
         deadEl.appendChild(list);
@@ -5227,150 +6965,234 @@ ${r.line}`, {
   };
 
   // src/ui/panel/sections/log.ts
+  function link(text, href) {
+    if (!href) return document.createTextNode(text);
+    const a = document.createElement("a");
+    a.textContent = text;
+    a.href = href;
+    a.className = "log-link";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  }
+  function rowFor(b, ctx) {
+    const row = document.createElement("article");
+    row.className = "log-row";
+    const comment = b.source === "CMT";
+    const account = b.source === "BL";
+    const net = b.source === "NET";
+    const source = comment ? "评论" : account ? "账号" : net ? "加载前拦截" : "页面匹配";
+    const title = b.title || b.link || b.bvid || b.up || b.uid && "UID " + b.uid || source;
+    const url = b.bvid ? "https://www.bilibili.com/video/" + encodeURIComponent(b.bvid) : /^https?:\/\//i.test(b.link) ? b.link : "";
+    const author = b.uid ? "https://space.bilibili.com/" + encodeURIComponent(b.uid) : "";
+    const up = b.up || b.uid && "UID " + b.uid;
+    const icon = comment ? "chat" : account ? "user" : "video";
+    row.innerHTML = `<div class="log-main"><span class="log-kind">${glyph(icon)}</span>
+    <div class="log-tx"><strong></strong><div class="log-meta"></div></div></div>
+    <div class="log-reason"></div><div class="log-actions"></div>`;
+    q(row, "strong").append(link(title, url));
+    q(row, "strong").title = title;
+    const meta = q(row, ".log-meta");
+    if (up && up !== title) meta.append(link(up, author), " · ");
+    if (up === title && author) q(row, "strong").replaceChildren(link(title, author));
+    meta.append(source);
+    meta.title = [b.up, b.uid, b.bvid].filter(Boolean).join(" · ");
+    const allowedUp = comment ? M.cmtAllowUidSet.has(b.uid) || M.cmtAllowNameSet.has(lc(b.up)) : authorAllowed(b);
+    const allowedVideo = !!b.bvid && M.allowBvidSet.has(b.bvid);
+    const status = allowedUp ? comment ? "已放行评论者" : "已放行此 UP 主" : allowedVideo ? "已放行此视频" : "";
+    const reason = q(row, ".log-reason");
+    reason.textContent = displayReason(b.reason);
+    if (!account && status) {
+      const mark = document.createElement("span");
+      mark.className = "log-current";
+      mark.textContent = status + (net ? " · 下次加载生效" : "");
+      reason.prepend(mark);
+    }
+    const actions = q(row, ".log-actions");
+    function button(parent, label, cls, action) {
+      const el2 = document.createElement("button");
+      el2.className = cls;
+      el2.textContent = label;
+      el2.onclick = action;
+      parent.append(el2);
+      return el2;
+    }
+    if (!account && !comment && b.bvid && !allowedVideo && !allowedUp) {
+      button(actions, "只放行此视频", "log-pass primary", () => videoAction(b, "allowVideo", net)).title = "加入视频白名单，不影响同一 UP 主的其他视频";
+    }
+    if (!account && up && !allowedUp) {
+      if (comment && /^评论(?:用户|UID|昵称词):/.test(b.reason)) {
+        button(actions, "放行评论者", "log-pass", () => commentAction(b.uid, b.up, true));
+      } else if (!comment) {
+        button(actions, "放行此 UP 主", "log-pass", () => videoAction(b, "allowUp", net)).title = "加入 UP 主白名单，放行这位作者的全部视频";
+      }
+    }
+    if (!account && status)
+      button(actions, "查看放行规则", "log-pass", () => {
+        const uid = (comment ? M.cmtAllowUidSet : M.allowUidSet).has(b.uid);
+        const key = comment ? uid ? "allowUids" : "allowNames" : !allowedUp ? "bvids" : uid ? "uids" : "upNames";
+        ctx.go(
+          comment ? "comment" : "allow",
+          '[data-field="' + key + '"]',
+          !allowedUp ? b.bvid : uid ? b.uid : b.up
+        );
+      });
+    if (account && b.accountResult === "added" && canUndo(b.uid, b.operation)) {
+      button(
+        actions,
+        "撤销账号拉黑",
+        "log-undo",
+        () => void confirmUnblock(b.uid, b.operation, b.up, refreshPanelIfOpen)
+      );
+    }
+    const extra = document.createElement("div");
+    extra.className = "log-extra";
+    extra.hidden = true;
+    const loc = account ? null : comment ? locateCommentRule(b.reason) : locateRule(b.reason);
+    if (loc) {
+      const arr = comment ? CONFIG.comment : CONFIG.block;
+      const list = arr[loc.field];
+      button(extra, "删除这条规则", "log-delete", async () => {
+        const version2 = ruleVersion;
+        const current2 = watchConfig();
+        const ok = await confirmModal(`删除「${loc.line}」后，该规则将不再过滤任何${comment ? "评论" : "视频"}。`, {
+          title: "删除规则",
+          okText: "删除",
+          danger: true
+        });
+        if (!ok) return;
+        const at = list.indexOf(loc.line);
+        if (at < 0 || !current2() || ruleVersion !== version2) return toast("规则已变化，请重新核对");
+        removeFromList(list, loc.line);
+        const stillRemoved = watchConfig();
+        toast("已删除规则 · " + loc.line, "info", {
+          label: "撤销",
+          onClick: () => {
+            if (!stillRemoved()) return toast("规则已变化，请重新核对");
+            restoreToList(list, loc.line, at);
+            refreshPanelIfOpen();
+          }
+        });
+        refreshPanelIfOpen();
+      });
+    } else if (!account && !comment && REASON_RULE_FIELD[b.reason.split(":")[0]]) {
+      if (b.reason.startsWith("关键词:")) {
+        button(
+          extra,
+          "核对本地关键词",
+          "log-source",
+          () => ctx.go("black", '[data-field="keywords"]', b.reason.slice("关键词:".length))
+        );
+      }
+      button(extra, "检查订阅规则", "log-source", () => ctx.go("tools", "#bfb-sub-url"));
+    }
+    if (!account && (comment ? b.uid : up || b.bvid)) {
+      button(
+        extra,
+        "拉黑到 B 站账号…",
+        "log-blk",
+        () => void blacklistUp(b, refreshPanelIfOpen, comment, "屏蔽记录")
+      );
+    }
+    if (extra.childElementCount) {
+      const more = button(actions, "更多", "log-more", () => {
+        extra.hidden = !extra.hidden;
+        more.setAttribute("aria-expanded", String(!extra.hidden));
+      });
+      more.setAttribute("aria-expanded", "false");
+      row.append(extra);
+    }
+    if (!actions.childElementCount) actions.remove();
+    return row;
+  }
   var logSection = {
     tab: "tools",
-    render(host, ctx) {
-      const logSec = document.createElement("div");
-      logSec.className = "sec";
-      logSec.innerHTML = `<label>🔎 屏蔽记录（本次会话共 <span id="bfb-log-count">0</span> 条） <button class="act ghost" id="bfb-log-toggle" style="float:right">展开 / 收起</button></label><div class="stat" id="bfb-log-tally">分类：暂无</div><div id="bfb-log-list" style="display:none;max-height:240px;overflow:auto;overscroll-behavior:contain;margin-top:6px;font-size:12px"></div>`;
-      host.appendChild(logSec);
-      const logList = q(logSec, "#bfb-log-list");
-      const logCount = q(logSec, "#bfb-log-count");
-      const logTally = q(logSec, "#bfb-log-tally");
-      const foot = document.createElement("div");
-      foot.className = "sec";
-      foot.innerHTML = `<a class="manage" href="${BLACKLIST_MANAGE_URL}" target="_blank">→ 打开 B 站官方黑名单管理页（取消拉黑 / 查看人数）</a>
-      <div class="stat" style="margin-top:6px" title="「拦」来源的计数是「已从接口数据中删除」——极少数情况下那批数据最终没被页面渲染（请求重试、组件卸载），此时计数会略高于你实际少看到的条数。">累计拦截 <span id="bfb-foot-total">0</span> 次 · 本次会话 <span id="bfb-foot-session">0</span> 次</div>`;
-      host.appendChild(foot);
-      const footTotal = q(foot, "#bfb-foot-total");
-      const footSession = q(foot, "#bfb-foot-session");
-      const refreshLog = () => {
-        logCount.textContent = String(blockedLog.length);
-        const tally = tallyLog();
-        logTally.textContent = "分类：" + (Object.keys(tally).length ? Object.entries(tally).map(([k, v]) => `${k}×${v}`).join("  ") : "暂无");
-        footTotal.textContent = String(CONFIG.blockedCount);
-        footSession.textContent = String(sessionBlocked);
-        if (logList.style.display === "none") return;
-        logList.innerHTML = "";
-        if (!blockedLog.length) {
-          logList.innerHTML = '<div class="stat">暂无记录</div>';
-          return;
+    render(host2, ctx) {
+      const sec = document.createElement("div");
+      sec.className = "sec";
+      sec.innerHTML = `<label>屏蔽记录 <span id="bfb-log-count"></span><button class="act ghost" id="bfb-log-toggle">展开记录</button></label>
+      <div class="stat" id="bfb-log-tally"></div><div id="bfb-log-list" style="display:none"></div>
+      <div class="stat">本次加载命中 <span id="bfb-foot-session"></span> 次 · 累计 <span id="bfb-foot-total"></span> 次</div>
+      <div class="stat">本页保留最近 ${BLOCKED_LOG_MAX} 条记录，刷新后清空。加载前移除的视频可点标题查看，放行后下次加载生效。</div>
+      <a class="manage" href="${BLACKLIST_MANAGE_URL}" target="_blank" rel="noopener noreferrer">管理 B 站账号黑名单 ${glyph("external")}</a>`;
+      host2.appendChild(sec);
+      const list = q(sec, "#bfb-log-list");
+      const toggle = q(sec, "#bfb-log-toggle");
+      const recent = q(ctx.groups.base, "#bfb-recent-list");
+      const full = /* @__PURE__ */ new Map();
+      const latest = /* @__PURE__ */ new Map();
+      let limit = 20;
+      let version2 = ruleVersion;
+      function display(target, rows, n) {
+        const entries = blockedLog.slice(0, n);
+        const keep = new Set(entries);
+        for (const [entry, row] of rows) {
+          if (!keep.has(entry)) {
+            row.remove();
+            rows.delete(entry);
+          }
         }
-        const blacklisted = new Set(ruleLines(CONFIG.block.uids));
-        blockedLog.slice(0, 100).forEach((b) => {
-          const row = document.createElement("div");
-          row.className = "log-row";
-          const tx = document.createElement("span");
-          tx.className = "log-tx";
-          const desc = b.title || (b.link ? b.link.replace(/^https?:\/\//, "").slice(0, 48) : "") || b.bvid || (b.uid ? "UID " + b.uid : "") || "(无可辨识信息)";
-          const srcTag = b.src === "BL" ? '<span class="log-src net">黑</span>' : b.src === "NET" ? '<span class="log-src net">拦</span>' : b.src === "CMT" ? '<span class="log-src dom">评</span>' : '<span class="log-src dom">隐</span>';
-          const safeHttp = (u) => u && /^https?:\/\//i.test(u) ? u : "";
-          const upHref = b.uid ? "https://space.bilibili.com/" + encodeURIComponent(b.uid) : "";
-          const vidHref = b.bvid ? "https://www.bilibili.com/video/" + encodeURIComponent(b.bvid) : safeHttp(b.link);
-          const A = (href, inner) => `<a class="log-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${inner}</a>`;
-          const upHtml = b.up ? (upHref ? A(upHref, "<b>" + escapeHtml(b.up) + "</b>") : "<b>" + escapeHtml(b.up) + "</b>") + " · " : "";
-          const descHtml = vidHref ? A(vidHref, escapeHtml(desc)) : escapeHtml(desc);
-          tx.innerHTML = `${srcTag}<span class="log-rs">[${escapeHtml(b.reason)}]</span> ${upHtml}${descHtml}`;
-          tx.title = (b.up ? b.up + " · " : "") + (b.title || desc) + (b.bvid ? "  ·  " + b.bvid : "") + (b.uid ? "  ·  UID " + b.uid : "") + (b.link ? "\n" + b.link : "");
-          row.appendChild(tx);
-          if (b.up || b.uid) {
-            const pass = document.createElement("button");
-            pass.className = "log-pass";
-            pass.textContent = "✅放行";
-            pass.title = "误伤了？把该 UP 加入白名单（永不屏蔽）。DOM 隐藏的会立即恢复，网络拦截删除的刷新后恢复。";
-            pass.onclick = () => {
-              if (b.uid) addToList(CONFIG.allow.uids, b.uid);
-              else addToList(CONFIG.allow.upNames, b.up);
-              toast(`已放行并加入白名单：${b.up || "UID " + b.uid}`);
-              refreshPanelIfOpen();
-            };
-            row.appendChild(pass);
-          }
-          const isBlacklisted = b.uid && blacklisted.has(String(b.uid));
-          const loc = b.src === "BL" && isBlacklisted ? null : locateRule(b.reason);
-          if (loc) {
-            const del = document.createElement("button");
-            del.className = "log-pass";
-            del.textContent = "✂删规则";
-            del.title = `这条是被规则「${loc.line}」拦下的。删掉它（刷新后此类视频恢复推荐）。`;
-            del.onclick = () => {
-              confirmModal(`删除规则「${loc.line}」？此后它不再屏蔽任何视频。`, { title: "删除规则", okText: "删除", danger: true }).then((ok) => {
-                if (!ok) return;
-                const arr = CONFIG.block[loc.field];
-                const at = arr.indexOf(loc.line);
-                removeFromList(arr, loc.line);
-                toast(`已删除规则：${loc.line}`, "info", {
-                  label: "撤销",
-                  onClick: () => {
-                    restoreToList(arr, loc.line, at);
-                    refreshPanelIfOpen();
-                  }
-                });
-                refreshPanelIfOpen();
-              });
-            };
-            row.appendChild(del);
-          } else if (b.reason.indexOf(":") > 0 && REASON_RULE_FIELD[b.reason.slice(0, b.reason.indexOf(":"))]) {
-            const hint = document.createElement("span");
-            hint.className = "log-src";
-            hint.textContent = "订阅";
-            hint.title = "这条规则来自已启用的订阅，不在你自己的名单里。要停用它请到「工具 → 规则订阅」。";
-            row.appendChild(hint);
-          }
-          if (b.src === "BL" && isBlacklisted) {
-            const undo = document.createElement("button");
-            undo.className = "log-undo";
-            undo.textContent = "↩撤销";
-            undo.title = "撤销拉黑：账号侧移出黑名单 + 本地恢复（刷新后该 UP 恢复推荐）";
-            undo.onclick = () => {
-              confirmModal(`撤销拉黑「${b.up || "UID " + b.uid}」？将移出账号黑名单，刷新后恢复推荐。`, { title: "撤销拉黑", okText: "撤销" }).then((ok) => {
-                if (!ok) return;
-                undo.disabled = true;
-                undo.textContent = "…";
-                unblockUp(String(b.uid), b.up, () => refreshLog());
-              });
-            };
-            row.appendChild(undo);
-          } else if (b.up || b.uid || b.bvid) {
-            const blk = document.createElement("button");
-            blk.className = "log-blk";
-            blk.textContent = "⛔拉黑";
-            blk.title = "拉黑该 UP（同步账号黑名单）";
-            blk.onclick = () => {
-              confirmModal(`确定拉黑「${b.up || "UID " + b.uid || b.bvid}」并写入账号黑名单？
-刷新后不再推荐、不可一键撤销（可在此处「撤销」恢复）。`, {
-                title: "拉黑确认",
-                okText: "拉黑",
-                danger: true
-              }).then((ok) => {
-                if (!ok) return;
-                blk.disabled = true;
-                blk.textContent = "…";
-                blacklistUp({ up: b.up, uid: b.uid, bvid: b.bvid }, () => refreshLog());
-              });
-            };
-            row.appendChild(blk);
-          }
-          logList.appendChild(row);
-        });
+        if (!entries.length) return;
+        target.querySelector(".empty")?.remove();
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const row = rows.get(entry) || rowFor(entry, ctx);
+          rows.set(entry, row);
+          if (target.children[i] !== row) target.insertBefore(row, target.children[i] || null);
+        }
+      }
+      const refresh = () => {
+        if (ruleVersion !== version2) {
+          version2 = ruleVersion;
+          full.clear();
+          latest.clear();
+          recent.replaceChildren();
+          list.replaceChildren();
+        }
+        q(sec, "#bfb-log-count").textContent = String(blockedLog.length);
+        q(sec, "#bfb-log-tally").textContent = Object.entries(tallyLog()).map(([k, v]) => displayReason(k) + " × " + v).join(" · ");
+        q(sec, "#bfb-foot-total").textContent = String(CONFIG.blockedCount);
+        q(sec, "#bfb-foot-session").textContent = String(sessionBlocked);
+        display(recent, latest, 3);
+        if (!blockedLog.length) {
+          recent.innerHTML = Object.values(CONFIG.block).some((v) => Array.isArray(v) && v.length) || CONFIG.subscriptions.length || CONFIG.comment.enabled || CONFIG.searchStrict || Object.entries(CONFIG).some(([k, v]) => k.startsWith("hide") && (Array.isArray(v) ? v.length : v)) || Object.entries(CONFIG.block).some(([k, v]) => typeof v === "number" && v && k !== "spamMinViews") ? '<div class="empty">暂无拦截记录</div>' : `<div class="empty">${glyph("star")}<strong>暂无屏蔽规则</strong>添加规则后，将自动过滤匹配的视频。</div>`;
+        }
+        const expanded = list.style.display === "block";
+        toggle.textContent = expanded ? "收起记录" : "展开记录";
+        toggle.setAttribute("aria-expanded", String(expanded));
+        if (!expanded) return;
+        list.querySelector(".log-next")?.remove();
+        display(list, full, limit);
+        if (!blockedLog.length) list.innerHTML = '<div class="empty">暂无拦截记录</div>';
+        if (blockedLog.length > limit) buttonMore();
       };
-      q(logSec, "#bfb-log-toggle").onclick = () => {
-        logList.style.display = logList.style.display === "none" ? "block" : "none";
-        refreshLog();
+      function buttonMore() {
+        const next2 = document.createElement("button");
+        next2.className = "log-next act ghost";
+        next2.textContent = "再显示 20 条";
+        next2.onclick = () => {
+          limit += 20;
+          refresh();
+        };
+        list.append(next2);
+      }
+      toggle.onclick = () => {
+        list.style.display = list.style.display === "block" ? "none" : "block";
+        refresh();
       };
-      ctx.setStatsRefresh(refreshLog);
-      refreshLog();
+      ctx.setStatsRefresh(refresh);
+      refresh();
     }
   };
 
   // src/ui/panel/index.ts
   var PANEL_TABS = [
-    ["base", "⚙ 基础", "常规开关与卡片类型过滤"],
-    ["black", "🚫 黑名单", "按标题、UP 主、分区屏蔽，即时生效；以 /.../ 包裹表示正则（如 /震惊.*竟然/），否则为关键词包含匹配（不区分大小写）"],
-    ["api", "🛰 进阶", "按播放量、时长，以及标签、数据等维度精细过滤（标签类维度需开启下方「精确过滤」）"],
-    ["comment", "💬 评论", "过滤视频与动态评论区的引战、水军、营销及 AI 评论（基于评论数据隐藏，仅在含评论的页面生效，与视频规则相互独立）"],
-    ["allow", "⭐ 白名单", "命中白名单的内容永不隐藏，优先级最高"],
-    ["tools", "🧰 工具", "预置库、重置、屏蔽记录"]
+    ["base", "基础", ""],
+    ["black", "黑名单", "匹配任一规则时屏蔽视频。"],
+    ["api", "进阶", "标签和作者条件需要联网过滤。"],
+    ["comment", "评论", "评论名单与视频名单相互独立。"],
+    ["allow", "白名单", "优先放行符合条件的视频。"],
+    ["tools", "工具", ""]
   ];
   var SECTIONS = [
     baseSection,
@@ -5379,21 +7201,23 @@ ${r.line}`, {
     apiListsSection,
     commentSection,
     allowListsSection,
+    logSection,
     presetsSection,
-    regexTesterSection,
+    subscriptionsSection,
+    nameListSection,
+    batchBlockSection,
     ioSection,
     backupsSection,
-    // 紧跟导入导出：都是「配置的保存与找回」，放一块儿用户才想得起来它
-    nameListSection,
-    subscriptionsSection,
-    batchBlockSection,
-    resetSection,
     healthSection,
     ruleHealthSection,
-    logSection
+    regexTesterSection,
+    helpSection,
+    resetSection
   ];
   var activeTab = "base";
   var finderQuery = "";
+  var lastSearch = "";
+  var navigate;
   var lastFocus = null;
   function panelEl() {
     return document.getElementById("bfb-panel");
@@ -5412,8 +7236,7 @@ ${r.line}`, {
     p.setAttribute("aria-label", "biliHoyoFairy 设置");
     ["keydown", "keypress", "keyup", "input"].forEach((ev) => {
       p.addEventListener(ev, (e) => {
-        const t = e.target;
-        if (t instanceof Element && t.matches("input, textarea, select")) e.stopPropagation();
+        e.stopPropagation();
       });
     });
     document.addEventListener(
@@ -5421,6 +7244,7 @@ ${r.line}`, {
       (e) => {
         if (e.key !== "Escape" || !p.classList.contains("open")) return;
         if (document.querySelector(".bfb-modal-back")) return;
+        e.stopPropagation();
         closePanel();
       },
       true
@@ -5429,119 +7253,220 @@ ${r.line}`, {
     return p;
   }
   function renderPanel(p) {
+    if (p.querySelector("[data-busy]")) return;
+    const scroll = p.scrollTop;
+    const batchResults = Array.from(p.querySelectorAll("#bfb-list-status, #bfb-batch-result"));
+    const inputs = "input[type=text]:not(.bfb-finder input),textarea";
+    const drafts = Array.from(p.querySelectorAll(inputs), (el2) => el2.value);
+    const expanded = Array.from(
+      p.querySelectorAll("details:not(.bfb-sub-rules)"),
+      (d) => d.open
+    );
+    const logOpen = p.querySelector("#bfb-log-list")?.style.display === "block";
     p.innerHTML = "";
     setStatsRefresh(null);
-    const h2 = document.createElement("h2");
-    h2.innerHTML = `🛡 biliHoyoFairy · 抗击黑潮 <small style="font-weight:normal;opacity:.6;font-size:12px">v${VERSION} · ${pageType()}</small> <span class="x" role="button" tabindex="0" aria-label="关闭设置面板">✕</span>`;
-    p.appendChild(h2);
-    const xBtn = q(h2, ".x");
-    xBtn.onclick = closePanel;
-    xBtn.onkeydown = (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        closePanel();
-      }
-    };
+    const head = document.createElement("div");
+    head.className = "bfb-head";
+    head.innerHTML = `<h2><span class="bfb-logo">${glyph("shield")}</span>
+    <span class="bfb-brand">biliHoyoFairy
+      <span class="bfb-meta"><small>v${escapeHtml(VERSION)}</small>
+        <a href="${REPO_URL}" target="_blank" rel="noopener noreferrer" aria-label="打开 GitHub 仓库">GitHub ${glyph("external")}</a>
+      </span>
+    </span>
+    <button id="bfb-find-open" aria-label="搜索设置与规则" title="搜索设置与规则">${glyph("search")}</button>
+    <button id="bfb-settings" aria-label="浏览偏好" title="浏览偏好">${glyph("sliders")}</button>
+    <button class="x" aria-label="关闭设置面板">${glyph("close")}</button></h2>`;
+    p.appendChild(head);
+    q(head, ".x").onclick = closePanel;
     const tabBar = document.createElement("div");
     tabBar.className = "tabs";
-    p.appendChild(tabBar);
+    head.appendChild(tabBar);
     if (!PANEL_TABS.some(([id]) => id === activeTab)) activeTab = "base";
     const groups = {};
     PANEL_TABS.forEach(([id, label, tip]) => {
       const tb = document.createElement("button");
       tb.className = "tab" + (id === activeTab ? " active" : "");
       tb.textContent = label;
+      tb.setAttribute("aria-pressed", String(id === activeTab));
       tabBar.appendChild(tb);
       const g = document.createElement("div");
       g.className = "bfb-group" + (id === activeTab ? " active" : "");
       const tipEl = document.createElement("div");
       tipEl.className = "grp-tip";
       tipEl.textContent = tip;
-      g.appendChild(tipEl);
+      if (tip) g.appendChild(tipEl);
+      g.dataset.tab = id;
       p.appendChild(g);
       groups[id] = g;
       tb.onclick = () => {
+        if (finderQuery) {
+          finderQuery = "";
+          fInput.value = "";
+        }
+        hideFinder();
+        if (id === "base" || id === "tools") runStatsRefresh();
         activeTab = id;
-        tabBar.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
+        tabBar.querySelectorAll(".tab").forEach((x) => {
+          x.classList.remove("active");
+          x.setAttribute("aria-pressed", String(x === tb));
+        });
         tb.classList.add("active");
         Object.values(groups).forEach((x) => x.classList.remove("active"));
         g.classList.add("active");
+        g.dispatchEvent(new Event("bfb-show"));
         p.scrollTop = 0;
       };
     });
+    const names = new Map(PANEL_TABS.map(([id, name]) => [id, name]));
+    const results = document.createElement("div");
+    results.id = "bfb-results";
+    p.append(results);
     const finder = document.createElement("div");
     finder.className = "bfb-finder";
-    const fInput = document.createElement("input");
-    fInput.type = "text";
-    fInput.placeholder = "搜索设置项…";
-    const fClear = document.createElement("button");
-    fClear.textContent = "✕";
-    fClear.title = "清除";
-    const fStat = document.createElement("span");
-    fStat.className = "fst";
-    finder.append(fInput, fClear, fStat);
-    p.insertBefore(finder, tabBar.nextSibling);
-    let total = 0;
-    const applyFinder = () => {
-      const kw = fInput.value.trim().toLowerCase();
-      Object.entries(groups).forEach(([id, g]) => {
-        const secs = Array.from(g.querySelectorAll(":scope > .sec"));
-        let shown = 0;
-        for (const sec of secs) {
-          const hit = !kw || (sec.textContent || "").toLowerCase().includes(kw);
-          sec.style.display = hit ? "" : "none";
-          if (hit) shown++;
-        }
-        const tip = g.querySelector(".grp-tip");
-        if (tip) tip.style.display = kw ? "none" : "";
-        g.classList.toggle("active", kw ? shown > 0 : id === activeTab);
-        total += shown;
-      });
+    finder.innerHTML = `${glyph("search")}<input type="text" aria-label="搜索设置与规则" placeholder="搜索设置与规则">
+    <span class="fst"></span><button aria-label="关闭搜索">${glyph("close")}</button>`;
+    const fInput = q(finder, "input");
+    const fStat = q(finder, ".fst");
+    const searchButton = q(head, "#bfb-find-open");
+    const back = document.createElement("button");
+    back.className = "bfb-return";
+    back.textContent = "‹ 返回搜索结果";
+    back.hidden = !lastSearch;
+    head.insertBefore(finder, tabBar);
+    head.append(back);
+    const hideFinder = () => {
+      p.classList.remove("finding");
+      finder.hidden = results.hidden = true;
+      searchButton.setAttribute("aria-expanded", "false");
+      back.hidden = !lastSearch;
     };
+    const jump = (tab, target, filter) => {
+      const index = PANEL_TABS.findIndex(([id]) => id === tab);
+      tabBar.children[index]?.dispatchEvent(new Event("click"));
+      if (!target) return;
+      if (target.id === "bfb-search-strict" && target.matches(":disabled"))
+        target = q(groups.api, "#bfb-search-mode");
+      if (target.closest(".bfb-scope[hidden]")) target = q(groups.base, "#bfb-rclick");
+      if (target.closest("#bfb-api-body[hidden]")) target = q(groups.api, "#bfb-api");
+      if (target.closest("#bfb-cmt-body[hidden]")) target = q(groups.comment, "#bfb-cmt");
+      const details = target.closest("details");
+      if (details) details.open = true;
+      if (target.id === "bfb-log-toggle" && target.getAttribute("aria-expanded") === "false") target.click();
+      const sec = target.closest(".sec") || target;
+      if (sec instanceof HTMLDetailsElement) sec.open = true;
+      sec.querySelector(":scope > .field-head[aria-expanded=false]")?.click();
+      const input = sec.querySelector(".chip-search input");
+      if (input && filter) {
+        input.value = filter;
+        input.dispatchEvent(new Event("input"));
+      }
+      const focus = target.matches("button,input,select") && !target.matches(":disabled") ? target : sec;
+      if (focus === sec) sec.tabIndex = -1;
+      const anchor = target.closest(".switch") || sec;
+      anchor.scrollIntoView({ block: "start" });
+      focus.focus({ preventScroll: true });
+    };
+    navigate = (tab, selector, filter) => jump(tab, selector ? groups[tab].querySelector(selector) : null, filter);
+    q(head, "#bfb-settings").onclick = () => navigate("base", ".preferences");
     const runFinder = () => {
-      total = 0;
-      applyFinder();
-      const kw = fInput.value.trim();
-      fStat.textContent = kw ? total ? `${total} 项` : "无匹配" : "";
-      fClear.style.display = kw ? "" : "none";
-      tabBar.style.display = kw ? "none" : "";
+      finder.hidden = false;
+      searchButton.setAttribute("aria-expanded", "true");
+      back.hidden = true;
+      finderQuery = fInput.value;
+      const kw = finderQuery.trim();
+      p.classList.toggle("finding", !!kw);
+      results.hidden = !kw;
+      const total = searchPanel(groups, names, kw, results, (result) => {
+        lastSearch = finderQuery;
+        jump(result.tab, result.target, result.filter);
+      });
+      fStat.textContent = kw ? total + " 项" : "";
       p.scrollTop = 0;
     };
-    fInput.value = finderQuery;
-    fClear.style.display = finderQuery ? "" : "none";
-    fInput.addEventListener("input", () => {
-      finderQuery = fInput.value;
-      runFinder();
-    });
-    fClear.onclick = () => {
-      fInput.value = "";
-      finderQuery = "";
+    const closeSearch = () => {
+      fInput.value = finderQuery = lastSearch = "";
+      hideFinder();
+      searchButton.focus();
+    };
+    searchButton.onclick = () => {
+      if (!finder.hidden) return closeSearch();
       runFinder();
       fInput.focus();
     };
+    back.onclick = () => {
+      fInput.value = lastSearch;
+      runFinder();
+      fInput.focus();
+    };
+    q(finder, "button").onclick = closeSearch;
+    fInput.oninput = runFinder;
+    fInput.value = finderQuery;
+    hideFinder();
     const ctx = {
       panel: p,
+      go: navigate,
       groups,
       // 重渲整个面板并保持打开状态（分区改了会影响别处展示时用）
-      rerender: () => {
-        renderPanel(p);
-        p.classList.add("open");
-      },
+      rerender: () => renderPanel(p),
       refreshStats: () => runStatsRefresh(),
       setStatsRefresh
     };
+    const groupsBySection = /* @__PURE__ */ new Map([
+      [logSection, "拦截与账号"],
+      [presetsSection, "规则来源"],
+      [nameListSection, "名单管理"],
+      [ioSection, "导入与备份"],
+      [healthSection, "诊断"],
+      [helpSection, "使用帮助"],
+      [resetSection, "重置"]
+    ]);
+    const jumps = document.createElement("nav");
+    jumps.className = "tool-links";
+    jumps.setAttribute("aria-label", "工具分组");
+    groups.tools.appendChild(jumps);
     for (const sec of SECTIONS) {
-      const host = groups[sec.tab];
-      if (!host) continue;
-      sec.render(host, ctx);
+      const host2 = groups[sec.tab];
+      if (!host2) continue;
+      const heading = groupsBySection.get(sec);
+      if (heading) {
+        const h = document.createElement("h3");
+        h.textContent = heading;
+        h.tabIndex = -1;
+        host2.appendChild(h);
+        const jump2 = document.createElement("button");
+        jump2.textContent = heading;
+        jump2.onclick = () => {
+          h.scrollIntoView({ block: "start" });
+          h.focus({ preventScroll: true });
+        };
+        jumps.appendChild(jump2);
+      }
+      sec.render(host2, ctx);
     }
+    for (const result of batchResults) q(p, "#" + result.id).replaceChildren(...result.childNodes);
+    wireGuides(ctx);
+    p.querySelectorAll(inputs).forEach((el2, i) => {
+      if (!drafts[i] || el2.value) return;
+      el2.value = drafts[i];
+      if (el2.matches(".rule-input, .chip-search input") || el2.id === "bfb-list-input") el2.dispatchEvent(new Event("input"));
+    });
+    p.querySelectorAll("details:not(.bfb-sub-rules)").forEach((el2, i) => {
+      if (expanded[i]) el2.open = true;
+    });
+    if (logOpen) q(p, "#bfb-log-toggle").click();
+    updateBadge();
     if (finderQuery) runFinder();
+    p.scrollTop = scroll;
   }
-  function openPanel2() {
+  function openPanel2(destination) {
     lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const p = buildPanel();
     renderPanel(p);
     p.classList.add("open");
+    p.removeAttribute("inert");
+    if (destination === "presets") return navigate("tools", "#bfb-presets");
+    if (destination === "log") return navigate("tools", "#bfb-log-toggle");
+    if (destination) return navigate(destination, destination === "comment" ? ".allow" : void 0);
     try {
       p.focus();
     } catch (e) {
@@ -5549,7 +7474,10 @@ ${r.line}`, {
   }
   function closePanel() {
     const p = panelEl();
-    if (p) p.classList.remove("open");
+    if (p) {
+      p.classList.remove("open");
+      p.setAttribute("inert", "");
+    }
     if (lastFocus) {
       try {
         lastFocus.focus();
@@ -5557,6 +7485,11 @@ ${r.line}`, {
       }
     }
     lastFocus = null;
+  }
+  function refreshPageContext() {
+    const panel = panelEl();
+    if (!panel?.classList.contains("open")) return;
+    panel.querySelectorAll(".bfb-group").forEach((group) => group.dispatchEvent(new Event("bfb-route")));
   }
   function refreshPanelIfOpen2() {
     const p = panelEl();
@@ -5574,7 +7507,7 @@ ${r.line}`, {
     setTimingEnabled(CONFIG.debug);
     setPanelHooks({
       refreshPanelIfOpen: () => refreshPanelIfOpen2(),
-      openPanel: () => openPanel2()
+      openPanel: openPanel2
     });
     setStatsListener(() => {
       if (document.body) updateBadge();
@@ -5585,13 +7518,17 @@ ${r.line}`, {
       logErr("配置告警", msg);
       if (document.body) toast(msg, "warn", void 0, 12e3);
     });
+    installSubSync((changed) => {
+      if (changed) rescanAfterRuleChange();
+      refreshSubscriptionList();
+    });
     installConfigSync(() => {
       rescanAfterRuleChange();
       if (document.body) updateBadge();
       const ae = document.activeElement;
       const typing = !!(ae && ae.closest("#bfb-panel") && ae.matches("input, textarea, select"));
       if (!typing) refreshPanelIfOpen2();
-      toast("⚙ 配置已在另一个标签页更新，本页已同步");
+      toast("已同步其他标签页的设置");
     });
     function installShadowHook() {
       const orig = Element.prototype.attachShadow;
@@ -5620,19 +7557,33 @@ ${r.line}`, {
         "color:#fb7299"
       );
       if (configRescue.corrupted) {
-        logErr("配置存档损坏", `已回落到默认配置；原始内容存于 GM 存储键 ${configRescue.backupKey}，原文见下一行`);
-        logErr("配置存档损坏（原始内容）", configRescue.raw);
-        toast("⚠ 配置存档损坏，设置已回到默认值。原内容已备份（详见控制台），请勿急着重设规则", "error");
+        logErr("配置存档损坏", `已回落到默认配置；原始内容存于 GM 存储键 ${configRescue.backupKey}`);
+        toast("配置读取失败，已使用默认设置。请先检查备份。", "error");
       }
       updateBadge();
-      applyHotSearchStyle();
+      applyAllStyleHides();
       harvestShadowRoots(document);
       scanAll();
       scanComments();
-      refreshSubscriptions(false);
+      refreshSubscriptions(false, refreshSubscriptionList);
+      let route = location.href;
+      const onRoute = () => {
+        if (route === location.href) return;
+        route = location.href;
+        refreshPageContext();
+        clearBlockedTargets();
+        hideHoverBtn();
+        closeCtxMenu();
+        rescanAfterRuleChange();
+      };
+      const navigation = window.navigation;
+      navigation?.addEventListener("currententrychange", onRoute);
+      window.addEventListener("popstate", onRoute);
+      window.addEventListener("hashchange", onRoute);
+      if (!navigation) setInterval(onRoute, 500);
       document.addEventListener("contextmenu", safe("onContextMenu", onContextMenu), true);
-      document.addEventListener("mouseover", safe("onCardHover", onCardHover), true);
-      document.addEventListener("scroll", safe("hideHoverBtn", hideHoverBtn), true);
+      document.addEventListener("mouseover", hoverHandler, true);
+      document.addEventListener("scroll", scrollHandler, true);
       document.addEventListener("click", safe("closeCtxMenu", closeCtxMenu), true);
       document.addEventListener("scroll", safe("closeCtxMenu", closeCtxMenu), true);
       document.addEventListener(
@@ -5646,28 +7597,33 @@ ${r.line}`, {
         markHealthReady();
         updateBadge();
         if (!CONFIG.enabled) return;
-        for (const w of healthReport()) logErr("运行自检", w);
+        for (const w of healthReport()) logErr("运行状态", w);
         if (sessionBlocked <= 0) return;
-        const top = Object.entries(tallyLog()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, v]) => `${k}×${v}`).join("、");
-        toast(`🛡 本次加载已拦截 ${sessionBlocked} 个：${top}（点右下角🛡看明细 / 放行）`);
+        const top = Object.entries(tallyLog()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, v]) => `${displayReason(k)} × ${v}`).join("、");
+        toast(`本次加载命中 ${sessionBlocked} 次 · ${top}`);
       }, STARTUP_SUMMARY_MS);
       if (!CONFIG.onboarded) {
         CONFIG.onboarded = true;
         saveConfig();
-        toast("👋 已启用。点这里挑几组预置规则，一分钟配好", "success", { label: "去挑选", onClick: openPanel2 }, 15e3);
+        toast("可添加规则，或右键点击视频进行屏蔽。", "success", { label: "挑选规则", onClick: () => openPanel2("presets") }, 15e3);
       }
-      GM_registerMenuCommand("打开设置面板", openPanel2);
+      GM_registerMenuCommand("打开设置面板", () => openPanel2());
       GM_registerMenuCommand("暂停/启用拦截", () => {
         CONFIG.enabled = !CONFIG.enabled;
         saveConfig();
         updateBadge();
-        if (CONFIG.enabled) scanAll();
+        rescanAfterRuleChange();
       });
       GM_registerMenuCommand("打开官方黑名单管理页", () => window.open(BLACKLIST_MANAGE_URL, "_blank"));
     }
     installNetworkHooks();
     installShadowHook();
-    startScanner();
+    const hoverHandler = safe("onCardHover", onCardHover);
+    const scrollHandler = safe("hideHoverBtn", hideHoverBtn);
+    startScanner((root) => {
+      root.addEventListener("mouseover", hoverHandler, true);
+      root.addEventListener("scroll", scrollHandler, true);
+    });
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", start);
     } else {
@@ -5675,3 +7631,237 @@ ${r.line}`, {
     }
   })();
 })();
+/*!
+MIT License
+
+Copyright (c) 2026 gendu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Open Chinese Convert (OpenCC) Dictionary
+Source: https://github.com/BYVoid/OpenCC/blob/master/data/dictionary/TSCharacters.txt
+License: Apache-2.0 (https://github.com/BYVoid/OpenCC/blob/master/LICENSE)
+
+biliHoyoFairy modified TSCharacters.txt for src/match/t2s.ts by selecting
+single-character mappings, using the first candidate, excluding unchanged
+characters and packing the result as adjacent character pairs.
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Portions Copyright (c) Microsoft Corporation.
+   Portions Copyright 2017 Google Inc.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/

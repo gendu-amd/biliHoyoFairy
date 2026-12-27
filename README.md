@@ -1,81 +1,42 @@
-# biliHoyoFairy
+# biliHoyoFairy · B 站内容过滤
 
-**净化 B 站推荐流的用户脚本。** 在推荐数据抵达页面之前就把命中规则的视频删掉——不是事后隐藏，所以没有遮罩、留白和闪烁。
+按关键词或 UP 主隐藏不想看的视频，过滤评论和推广卡片。**本地屏蔽不影响 B 站账号。**
 
-[![Install](https://img.shields.io/badge/Tampermonkey-一键安装-fb7299)](https://raw.githubusercontent.com/gendu-amd/biliHoyoFairy/main/biliHoyoFairy.user.js)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.0.8-lightgrey)](CHANGELOG.md)
+[![安装脚本](https://img.shields.io/badge/Tampermonkey-安装脚本-c72d60?style=for-the-badge)](https://raw.githubusercontent.com/gendu-amd/biliHoyoFairy/main/biliHoyoFairy.user.js)　[Greasy Fork](https://greasyfork.org/zh-CN/scripts/582873) · [使用指南](docs/GUIDE.md) · [反馈问题](https://github.com/gendu-amd/biliHoyoFairy/issues)
 
-![拦截前后对比](https://github.com/user-attachments/assets/49cb7653-931d-407d-9369-ac65e018b8f9)
+![模拟推荐流中，标题含「限时抢购」的视频被隐藏，下一条视频自动补位](docs/images/comparison.png)
 
-<table>
-<tr>
-<td width="33%" valign="top"><b>设置面板</b><br>即改即生效<br><br><img alt="设置面板" src="https://github.com/user-attachments/assets/73b25954-3bd7-49d1-a002-6e354043db3d"></td>
-<td width="33%" valign="top"><b>屏蔽记录</b><br>看得见拦了什么，可就地放行<br><br><img alt="屏蔽记录" src="https://github.com/user-attachments/assets/4a2148cb-785a-42ad-9362-b4506ea2176f"></td>
-<td width="33%" valign="top"><b>评论区过滤</b><br>引战 / 水军 / 营销评论<br><br><img alt="评论区过滤" src="https://github.com/user-attachments/assets/b0ea0c59-1a6d-46e8-a121-321339777d2c"></td>
-</tr>
-</table>
+## 快速开始
 
-## 安装
+1. 安装 [Tampermonkey](https://www.tampermonkey.net/)，按提示启用用户脚本。选择上方任一来源安装脚本，只装一份即可。
+2. 刷新 B 站页面，点右下角的脚本角标，打开「基础 → 添加规则」。
+3. 选「屏蔽标题关键词」，输入 `限时抢购`，查看匹配示例后点「添加」。
 
-1. 装 [Tampermonkey](https://www.tampermonkey.net/)（Edge / Chrome / Firefox）
-2. 点上面的 **一键安装** 徽章
-3. 打开 B 站，右下角出现 🛡 角标即可用
+**想找回某个视频？** 在「基础 → 最近拦截」点「只放行此视频」，其他规则照常生效。
 
-> 升级后请把已打开的 B 站标签页刷新一遍。
+![输入普通关键词预览匹配结果，从最近拦截放行单个视频](docs/images/workflow.png)
 
-## 能做什么
+## 还可以做什么
 
-**过滤维度** — 关键词（支持正则与 `title:` / `up:` / `part:` 作用域）、UP 主 / UID、BV 号、分区、视频标签、组合标签、UP 简介、播放量、点赞数、时长、广告卡、直播卡。白名单优先级最高。
+- **屏蔽视频或 UP 主**　右键点击视频卡片，可以只隐藏一次、持续屏蔽该视频，或屏蔽这位作者。
+- **单独过滤评论**　在「评论」中设置关键词和名单，和视频规则分开管理。
+- **使用现成规则**　浏览预置规则，或[订阅可信来源](docs/GUIDE.md#名单订阅和备份)。白名单优先于屏蔽规则。
 
-**覆盖范围** — 首页、热门、排行榜、搜索、播放页推荐、动态、评论区。
+支持首页、热门、排行榜、搜索、播放页推荐、动态和评论区。图中内容均为模拟示例。
 
-**一键拉黑** — 右键卡片或播放页 UP 即可拉黑，同步到 B 站账号黑名单，刷新后不再推荐；可撤销。支持批量。
+## 隐私与账号
 
-**看得见** — 屏蔽记录显示每条被拦的原因**具体是哪条规则**，并提供「放行」与「删规则」；规则体检列出过宽和从未命中的规则；运行自检在 B 站改版导致脚本静默失效时报警。
+普通关键词和 UID 在本地匹配。启用联网过滤会按需查询 B 站，订阅会访问你填写的网址。**只有确认拉黑后，脚本才会写入 B 站账号黑名单。** [了解联网和撤销范围](docs/GUIDE.md#联网与账号操作)
 
-**规则订阅** — 从 URL 自动拉取并合并黑名单，也能把自己的名单一键导出成订阅格式分享出去。
+[常见问题](docs/GUIDE.md#常见问题) · [规则写法](docs/GUIDE.md#规则写法) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [MIT 许可](LICENSE)
 
-## 规则语法
+<details>
+<summary>致谢与第三方许可</summary>
 
-| 写法 | 含义 |
-| --- | --- |
-| `原神` | 包含即命中，忽略大小写与全半角 |
-| `/震惊.*竟然/` | 正则，可加 `/…/i` 等标志 |
-| `title:原神` | 只匹配标题（另有 `up:` / `part:`） |
-| `原神 鸣潮` | 仅「组合标签」字段：同时含这一组才屏蔽 |
-
-一次可粘贴多条，用换行或逗号分隔。面板每个输入框旁的 `?` 里有同一份速查。
-
-## 隐私
-
-无自有服务器，不上传任何数据。只向 `api.bilibili.com`（取数 / 拉黑）与**你自己添加**的订阅源发起请求。全部规则与统计存在浏览器本地。
-
-## 注意事项
-
-- **拉黑写入你的 B 站账号黑名单**，执行前有二次确认；批量拉黑限速并在触发风控时自动暂停续传。
-- 「精确过滤」开启后才会按需读取视频标签、UP 简介、点赞数等数据；不开则完全不联网。
-- 规则改动会自动备份（升级前、规则条数骤降前），可在「工具 → 🗂 配置备份」回滚。
-
-## 开发
-
-```bash
-npm ci
-npm run build      # TypeScript → biliHoyoFairy.user.js（提交进仓库）
-npm test           # vitest
-npm run typecheck && npm run lint
-```
-
-架构、分层约定与设计红线见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)；发版前的冒烟清单见 [`docs/review/SMOKE-TEST.md`](docs/review/SMOKE-TEST.md)；变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
-
-欢迎 Issue 与 PR。改了 `src/` 请一并提交重新构建的产物，并升 `src/meta.js` 的 `@version`。
-
-## 致谢
+感谢 [mikodream 的 PR #2](https://github.com/gendu-amd/biliHoyoFairy/pull/2) 提供首页推广卡过滤方案。
 
 设计调研并借鉴了 [tjxwork 的多维过滤脚本](https://greasyfork.org/zh-CN/scripts/481629)、[festoney8/bilibili-cleaner](https://github.com/festoney8/bilibili-cleaner)、[codertesla/bilibili-1-click-blocker](https://github.com/codertesla/bilibili-1-click-blocker)、[nanatuo/bilibili-blocker](https://github.com/nanatuo/bilibili-blocker) 与 [tjsky/TabulaBili](https://github.com/tjsky/TabulaBili)。
 
-## License
+繁简对照表来自 [OpenCC](https://github.com/BYVoid/OpenCC) 的 `TSCharacters.txt`（Apache-2.0），已筛选单字映射，多候选取首项。详见[第三方许可与修改说明](THIRD-PARTY-NOTICES.txt)。仅在开启「繁简归一」时使用。
 
-[MIT](LICENSE)
-
-繁简对照表来自 [OpenCC](https://github.com/BYVoid/OpenCC) 的 `TSCharacters.txt`（Apache-2.0），已过滤为单字一一对应；仅在开启「简繁归一」时使用。
+</details>

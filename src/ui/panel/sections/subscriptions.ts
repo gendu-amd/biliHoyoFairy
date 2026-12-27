@@ -1,6 +1,8 @@
 // 规则订阅：从 URL 自动拉取并合并黑名单。订阅只并入黑名单维度，不碰白名单与开关。
-import { CONFIG, saveConfig } from '../../../config';
+import { CONFIG, saveConfig, subRulePath } from '../../../config';
 import { rescanAfterRuleChange } from '../../../dom';
+import { chipModel, personModel, renderListField } from '../../field';
+import { SUB_DIMS } from '../../../subscriptions/parse';
 import { escapeHtml } from '../../../util';
 import { refreshSubscriptions, syncSubscription, metaGet } from '../../../subscriptions/refresh';
 import { loadSubStore, saveSubStore } from '../../../subscriptions/store';
@@ -9,16 +11,31 @@ import { confirmModal } from '../../confirm';
 import { q } from '../ctx';
 import type { PanelSection } from '../ctx';
 
+// 订阅规则维度的用户可读名称（与 SUB_DIMS 一一对应）。
+const SUB_DIM_LABEL: Record<string, string> = {
+  uids: 'UID',
+  upNames: 'UP 主名称',
+  keywords: '关键词',
+  partitions: '分区',
+  tags: '视频标签',
+  upBio: 'UP 主简介',
+  bvids: 'BV 号',
+};
+
+export function refreshSubscriptionList() {
+  document.querySelector('#bfb-sub-list')?.dispatchEvent(new Event('bfb-sub-sync'));
+}
+
 export const subscriptionsSection: PanelSection = {
   tab: 'tools',
   render(host) {
     const subSec = document.createElement('div');
     subSec.className = 'sec';
-    subSec.innerHTML = `<label>规则订阅（从 URL 自动拉取并合并黑名单）</label>
-      <div class="addrow"><input type="text" id="bfb-sub-url" placeholder="订阅 URL（JSON 或文本，如 GitHub raw）"></div>
+    subSec.innerHTML = `<label>规则订阅</label>
+      <div class="addrow"><input type="text" id="bfb-sub-url" placeholder="订阅网址（JSON 或纯文本）"></div>
       <div class="addrow" style="margin-top:6px"><input type="text" id="bfb-sub-name" placeholder="备注名（可选）"><button id="bfb-sub-add">添加</button></div>
-      <div class="hint">订阅只并入<b>黑名单</b>的 7 个维度，不影响白名单与开关，按声明周期自动刷新。想自己维护一份，用「工具 → 导出为订阅名单」。</div>
-      <div class="toolbar" style="margin-top:8px"><button class="act ghost" id="bfb-sub-refresh">🔄 全部刷新</button></div>
+      <div class="hint">定期访问订阅网址，更新屏蔽规则。白名单和开关保持不变。请只添加可信来源。</div>
+      <div class="toolbar" style="margin-top:8px"><button class="act ghost" id="bfb-sub-refresh">刷新全部订阅</button></div>
       <div id="bfb-sub-list" style="margin-top:8px"></div>`;
     host.appendChild(subSec);
 
@@ -31,7 +48,7 @@ export const subscriptionsSection: PanelSection = {
       if (!subs.length) {
         const e = document.createElement('div');
         e.className = 'empty';
-        e.textContent = '（暂无订阅，添加 URL 后会显示在这里）';
+        e.textContent = '暂无订阅';
         subListEl.appendChild(e);
         return;
       }
@@ -43,7 +60,7 @@ export const subscriptionsSection: PanelSection = {
       const findSub = (url: string) => (CONFIG.subscriptions || []).find((s) => s.url === url);
       subs.forEach((sub) => {
         const e = store[sub.url] || {};
-        const status = e.ok ? `✅ ${e.count || 0} 条 · ${fmtSubTime(e.lastSync)}` : e.error ? `⚠ ${e.error}` : '未同步';
+        const status = e.ok ? `${e.error ? '更新失败，沿用缓存（' + e.error + '）' : '已同步'} · ${e.count || 0} 条 · 上次成功 ${fmtSubTime(e.lastSync)}` : e.error ? `${e.error}` : '未同步';
         const row = document.createElement('div');
         row.className = 'bfb-sub-row';
         row.innerHTML = `
@@ -60,9 +77,10 @@ export const subscriptionsSection: PanelSection = {
         };
         q(row, '.sub-refresh').onclick = () => {
           toast('刷新中…');
-          syncSubscription(sub.url, (ok) => {
-            rescanAfterRuleChange();
-            renderSubList();
+          syncSubscription(sub.url, (ok, changed) => {
+            if (ok === null) return;
+            if (changed) rescanAfterRuleChange();
+            refreshSubscriptionList();
             toast(ok ? '已刷新' : '刷新失败');
           });
         };
@@ -71,7 +89,7 @@ export const subscriptionsSection: PanelSection = {
             if (!ok) return;
             const i = (CONFIG.subscriptions || []).findIndex((s) => s.url === sub.url);
             if (i >= 0) CONFIG.subscriptions.splice(i, 1);
-            const st = loadSubStore();
+            const st = loadSubStore(true);
             delete st[sub.url];
             saveSubStore(st);
             saveConfig();
@@ -79,9 +97,42 @@ export const subscriptionsSection: PanelSection = {
             renderSubList();
           });
         };
+        // 订阅规则预览 + 单条停用：默认折叠，展开时才建 DOM，避免几万条 UID 把面板卡死。
+        if (e.ok && e.rules) {
+          const det = document.createElement('details');
+          det.className = 'bfb-sub-rules';
+          const sum = document.createElement('summary');
+          sum.textContent = '查看规则 / 单独停用';
+          det.appendChild(sum);
+          const box = document.createElement('div');
+          det.appendChild(box);
+          let built = false;
+          const buildRules = () => {
+            if (built) return;
+            built = true;
+            box.innerHTML = '';
+            for (const dim of SUB_DIMS) {
+              const arr = e.rules && e.rules[dim];
+              if (!Array.isArray(arr) || !arr.length) continue;
+              const path = subRulePath(sub.url, dim);
+              renderListField(box, {
+                subscription: true,
+                label: SUB_DIM_LABEL[dim] || dim,
+                model: dim === 'uids' || dim === 'upNames'
+                  ? personModel(arr, path, dim === 'uids')
+                  : chipModel(arr, false, path),
+              });
+            }
+          };
+          det.addEventListener('toggle', () => {
+            if (det.open) buildRules();
+          });
+          row.appendChild(det);
+        }
         subListEl.appendChild(row);
       });
     };
+    subListEl.addEventListener('bfb-sub-sync', renderSubList);
     renderSubList();
 
     q(subSec, '#bfb-sub-add').onclick = () => {
@@ -89,7 +140,7 @@ export const subscriptionsSection: PanelSection = {
       const nameEl = q<HTMLInputElement>(subSec, '#bfb-sub-name');
       const url = (urlEl.value || '').trim();
       const name = (nameEl.value || '').trim();
-      if (!/^https?:\/\//i.test(url)) return toast('请输入有效的 http(s) URL');
+      if (!/^https?:\/\//i.test(url)) return toast('请输入有效的 HTTP 或 HTTPS 网址');
       if ((CONFIG.subscriptions || []).some((s) => s.url === url)) return toast('该订阅已存在');
       CONFIG.subscriptions = CONFIG.subscriptions || [];
       CONFIG.subscriptions.push({ url, name, enabled: true });
@@ -97,18 +148,19 @@ export const subscriptionsSection: PanelSection = {
       urlEl.value = '';
       nameEl.value = '';
       renderSubList();
-      toast('已添加，正在拉取…');
-      syncSubscription(url, (ok) => {
-        rescanAfterRuleChange();
-        renderSubList();
-        toast(ok ? '订阅已同步' : '拉取失败，请检查 URL');
+      toast('已添加，正在更新…');
+      syncSubscription(url, (ok, changed) => {
+        if (ok === null) return;
+        if (changed) rescanAfterRuleChange();
+        refreshSubscriptionList();
+        toast(ok ? '订阅已同步' : '更新失败，请检查订阅网址');
       });
     };
     q(subSec, '#bfb-sub-refresh').onclick = () => {
       toast('刷新全部订阅…');
-      refreshSubscriptions(true, (n) => {
-        renderSubList();
-        toast(`已刷新（${n} 条有更新）`);
+      refreshSubscriptions(true, (n, failed) => {
+        refreshSubscriptionList();
+        toast('刷新完成，' + n + ' 个来源规则有变动，' + failed + ' 个失败', failed ? 'warn' : 'success');
       });
     };
   },

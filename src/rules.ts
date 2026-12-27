@@ -24,7 +24,7 @@ export function addEntries(entries: ReadonlyArray<{ arr: string[]; value: unknow
 }
 
 /** 批量删除，末尾统一一次存盘 + 重扫。返回真正删掉的条数。 */
-export function removeEntries(entries: ReadonlyArray<{ arr: string[]; value: unknown }>): number {
+export function removeEntries(entries: ReadonlyArray<{ arr: string[]; value: unknown }>, undo = false): number {
   const byArr = new Map<string[], Set<string>>();
   for (const e of entries) {
     let set = byArr.get(e.arr);
@@ -42,7 +42,7 @@ export function removeEntries(entries: ReadonlyArray<{ arr: string[]; value: unk
     arr.length = w;
   }
   if (n) {
-    saveConfig();
+    saveConfig(undo ? n : 0);
     emitRulesChanged();
   }
   return n;

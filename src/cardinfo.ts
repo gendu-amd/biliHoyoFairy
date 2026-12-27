@@ -28,7 +28,31 @@ export interface CardInfo {
   likes: number | null;
   isLive: boolean;
   isAd: boolean;
+  // 内容类型：可选——DOM 版式/部分接口没有这些字段，缺字段 = 不命中，不能报错。
+  isPgc?: boolean; // 番剧/影视/OGV
+  isCourse?: boolean; // 课程
+  isArticle?: boolean; // 专栏/文章
+  isVertical?: boolean; // 竖屏（接口 dimension 高>宽）
+  dynamicType?: string; // 动态流原始 type（DYNAMIC_TYPE_*），仅 normDynamicItem 填充
+  pubdate?: number | null; // 发布时间（秒）；DOM 版通常没有，接口版可能没有
+  searchText?: string; // 严格搜索用：标题+简介+标签（接口）或卡片可见文本（DOM）
 }
+
+/** 动态流 type -> 用户可读名称（配置/日志/UI 共用）。未列出的代码原样显示。 */
+export const DYNAMIC_TYPE_LABELS: Record<string, string> = {
+  DYNAMIC_TYPE_AV: '视频',
+  DYNAMIC_TYPE_DRAW: '图文',
+  DYNAMIC_TYPE_WORD: '纯文字',
+  DYNAMIC_TYPE_FORWARD: '转发',
+  DYNAMIC_TYPE_LIVE_RCMD: '直播推荐',
+  DYNAMIC_TYPE_LIVE: '直播',
+  DYNAMIC_TYPE_PGC: '番剧/影视',
+  DYNAMIC_TYPE_COURSES: '课程',
+  DYNAMIC_TYPE_ARTICLE: '专栏',
+  DYNAMIC_TYPE_MUSIC: '音乐',
+  DYNAMIC_TYPE_COMMON_SQUARE: '活动/通用',
+  DYNAMIC_TYPE_NONE: '无内容',
+};
 
 interface DetectFlags {
   detectAd: boolean;
@@ -66,6 +90,11 @@ export function cachedCardInfo(card: Element): CardInfo | null {
   return (card as CardWithInfo)._bfbInfo || null;
 }
 
+export function videoIdOf(card: Element): string {
+  const link = card.querySelector('a[href*="/video/"]');
+  return link?.getAttribute('href')?.match(/BV[0-9A-Za-z]+/)?.[0] || '';
+}
+
 export function extractCardInfo(card: Element, deepUid = true): CardInfo {
   const info: CardInfo = { title: '', up: '', uid: '', partition: '', bvid: '', duration: null, views: null, likes: null, isLive: false, isAd: false };
 
@@ -90,11 +119,7 @@ export function extractCardInfo(card: Element, deepUid = true): CardInfo {
   }
   info.partition = pickText(card, CARD_PARTITION_SELECTORS);
 
-  const aVideo = card.querySelector('a[href*="/video/"]');
-  if (aVideo) {
-    const m = (aVideo.getAttribute('href') || '').match(/(BV[0-9A-Za-z]+)/);
-    if (m) info.bvid = m[1];
-  }
+  info.bvid = videoIdOf(card);
 
   info.duration = parseDuration(pickText(card, CARD_DURATION_SELECTORS));
 
@@ -148,6 +173,14 @@ export function extractCardInfo(card: Element, deepUid = true): CardInfo {
     info.isAd = !!card.querySelector(AD_CARD_SELECTOR) || adBadge();
   }
 
+  // 内容类型：用稳定链接判断（类名各版式不同，链接路径相对稳定）。
+  // 竖屏在 DOM 上通常没有 dimension，留空（接口层能拿到才判）。
+  info.isPgc = !!card.querySelector('a[href*="/bangumi/play/"]');
+  info.isCourse = !!card.querySelector('a[href*="/cheese/play/"]');
+  info.isArticle = !!card.querySelector('a[href*="/read/cv"]');
+  // 搜索页 DOM 拿不到接口里的简介/标签，只能退到卡片可见文本；严格搜索默认关，已明确会漏。
+  info.searchText = text;
+
   return info;
 }
 
@@ -179,6 +212,10 @@ export function normDynamicItem(it: any): CardInfo | null {
     likes: null,
     isLive: it.type === 'DYNAMIC_TYPE_LIVE_RCMD' || !!major.live_rcmd,
     isAd: false,
+    isPgc: !!major.pgc,
+    isArticle: !!major.opus,
+    dynamicType: typeof it.type === 'string' ? it.type : '',
+    pubdate: typeof author.pub_ts === 'number' ? author.pub_ts : null,
   };
 }
 
@@ -194,20 +231,36 @@ export function normFeedItem(it: any): CardInfo | null {
   const adC = (ad && (ad.creative_content || ad.creative)) || {};
   // 搜索结果的 title 内含 <em class="keyword"> 高亮标签，去标签后再匹配（其它接口无标签，无副作用）
   const rawTitle = it.title || adC.title || adC.description || ad?.title || '';
+  const link = String(it.uri || it.jump_url || adC.url || adC.jump_url || '');
+  const cleanTitle = String(rawTitle || '').replace(/<[^>]*>/g, '');
+  const description = String(it.description || adC.description || '');
+  const tags = Array.isArray(it.tag) ? it.tag.map(String) : typeof it.tag === 'string' ? it.tag.split(',') : [];
+  const partition = it.tname || it.typename || '';
+  const searchText = [cleanTitle, description, partition, ...tags].filter(Boolean).join(' ');
+  const dim = it.dimension || {};
+  const w = typeof dim.width === 'number' ? dim.width : 0;
+  const h = typeof dim.height === 'number' ? dim.height : 0;
   return {
-    title: String(rawTitle || '').replace(/<[^>]*>/g, ''), // String()：接口偶发非字符串 title 时不抛错
+    title: cleanTitle, // String()：接口偶发非字符串 title 时不抛错
     up: owner.name || it.author || it.name || (ad && ad.source_content && ad.source_content.name) || '',
     uid: owner.mid != null ? String(owner.mid) : it.mid != null ? String(it.mid) : '',
     // 只认真正的分区字段。曾经兜底取过 rcmd_reason.content，但那是「已关注 / 高播放」这类**推荐理由**，
     // 不是分区；混进来会让 `分区:` 规则和 `part:` 关键词莫名其妙地匹配上推荐角标。
     // JSON 这一路本来就拿得到权威的 tname/typename，没有理由降级去用一个语义不同的字段。
-    partition: it.tname || it.typename || '',
+    partition,
     bvid: it.bvid || '',
-    link: it.uri || it.jump_url || adC.url || adC.jump_url || '',
+    link,
     duration: typeof it.duration === 'number' ? it.duration : it.duration ? parseDuration(it.duration) : null,
     views: stat.view != null ? stat.view : stat.play != null ? stat.play : it.play != null ? it.play : null,
     likes: stat.like != null ? stat.like : null, // 点赞数（feed JSON 才有；用于营销号低赞率识别）
     isLive: goto === 'live',
     isAd: goto === 'ad' || goto === 'cm' || !!it.ad_info || !!it.is_ad,
+    // 内容类型：goto 是 B 站接口的权威字段；链接路径作为兜底。dimension 只有部分接口返回。
+    isPgc: goto === 'bangumi' || goto === 'pgc' || !!it.ogv_info || /\/bangumi\/play\//.test(link),
+    isCourse: goto === 'cheese' || /\/cheese\/play\//.test(link),
+    isArticle: goto === 'article' || /\/read\/cv/.test(link),
+    isVertical: goto === 'vertical' || (w > 0 && h > 0 && h > w),
+    pubdate: typeof it.pubdate === 'number' ? it.pubdate : null,
+    searchText,
   };
 }

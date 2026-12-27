@@ -1,25 +1,28 @@
-// 一键拉黑：调官方 relation/modify (act=5) 写入账号黑名单，刷新后不再被推荐（未登录则仅本地屏蔽）。
+// 确认后调用 relation/modify (act=5) 写入账号黑名单，同时添加本地视频规则（未登录则仅本地屏蔽）。
 // 复用接口层的 view 缓存/限速队列与风控熔断；支持联合投稿连带拉黑与顺序批量拉黑。
 //
 // 本模块的返回值形状是**跨层契约**（面板的批量拉黑 / 名单批量处理都按它渲染进度与结果），
 // 所以下面的 interface 是导出的：调用方不该再各自猜一遍形状——猜错了不报错，只是进度条数字不对。
-import { fetchView, riskGuard } from './api';
-import { RISK_CODES } from './constants';
+import { riskGuard } from './api';
+import { BLOCKED_LOG_MAX, RISK_CODES } from './constants';
 import { getCookie } from './util';
 import { gmRequest } from './gm';
-import { CONFIG, saveConfig, setUidName } from './config';
+import { CONFIG, saveConfig, setUidListListener, setUidName } from './config';
+import { health } from './health';
 import { addToList, pushUnique, removeFromList } from './rules';
 import { emitRulesChanged } from './events';
 import { toast } from './ui/toast';
-import { extractCardInfo } from './cardinfo';
-import type { CardInfo } from './cardinfo';
-import { logBlocked } from './stats';
+import { confirmModal } from './ui/confirm';
+
+import { logBlockedEvent } from './stats';
+import { makeBlockEvent } from './block-event';
 import { log } from './logging';
 
 /** 待拉黑目标。uid 允许数字：联合投稿名单里的 mid 就是数字。 */
 export interface BlockTarget {
   uid: string | number;
   name?: string;
+  source?: string;
 }
 
 /** 没拉成的一条。code 为 null 表示网络层就失败了（压根没拿到业务码）。 */
@@ -32,6 +35,8 @@ export interface BlockFail {
 export interface BlockResult {
   added: number; // code 0：本次新写入账号黑名单
   already: number; // 22120：此前已在黑名单
+  addedUids: string[]; // 本次新增的 UID（供导出/撤销；顺序同执行顺序）
+  alreadyUids: string[]; // 此前已在黑名单的 UID
   failed: BlockFail[];
   total: number;
   done: number;
@@ -56,26 +61,14 @@ export interface BlockController {
   cancel(): void;
 }
 
-/** 拉黑入口的入参。只要 up/uid/bvid 三样里的任意一样——调用方常常只拿得到其中一两个，
- *  「哪样都没有时怎么退化」正是 blacklistUp 的主要职责。 */
-export type BlockSource = Partial<CardInfo>;
-
 /** 单次拉黑/撤销的回调：(是否成功, 业务码)。code 为 null 表示网络错误。 */
 export type BlockCb = (ok: boolean, code: number | null) => void;
-
-// 用 BV 号反查 UP 的 uid/name（页面取不到 UID 时的兜底，走视频详情接口）。复用接口层 view 缓存。
-function resolveUidByBvid(bvid: string, cb: (uid: string, name: string) => void): void {
-  fetchView(bvid, (d) => {
-    if (d && d.owner) cb(String(d.owner.mid), d.owner.name || '');
-    else cb('', '');
-  });
-}
 
 // relation/modify 常见错误码 → 友好文案。
 export const REL_ERR: Record<string, string> = {
   '-101': '未登录或登录已过期',
-  '-111': 'CSRF 校验失败，请刷新页面重试',
-  '-352': '触发 B 站风控，请稍后再试',
+  '-111': '登录校验失败，请刷新页面重试',
+  '-352': '请求受限，请稍后再试',
   22120: '该用户已在你的黑名单中',
 };
 
@@ -96,12 +89,15 @@ interface RelationRes {
 // 收成这一个函数。至于本地名单怎么改、弹什么文案、成功怎么算，两个动作本就不同，留给调用方——
 // 硬塞进来只会换成一堆回调参数，不比重复两遍好。
 function relationModify(uid: string, act: 5 | 6, done: (r: RelationRes) => void): void {
+  health.blacklistRequests++;
   const csrf = getCookie('bili_jct');
-  if (!csrf) {
+  if (!csrf || !/^[1-9]\d*$/.test(getCookie('DedeUserID'))) {
+    health.blacklistFailed++;
     done({ code: -101, msg: '', outcome: 'noauth' });
     return;
   }
-  gmRequest({
+  const sent = gmRequest({
+    timeout: 12000,
     method: 'POST',
     url: 'https://api.bilibili.com/x/relation/modify',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -113,57 +109,102 @@ function relationModify(uid: string, act: 5 | 6, done: (r: RelationRes) => void)
       let msg = '';
       try {
         const j = JSON.parse(res.responseText);
-        code = j.code;
+        code = typeof j.code === 'number' ? j.code : null;
         msg = j.message || '';
       } catch (e) {
         /* 响应不是 JSON（风控页/网关错误）：code 保持 null，调用方按「未知失败」处理 */
       }
       riskGuard.note(code); // 两个方向的响应都喂给熔断器（批量拉黑触发风控时全局退避）
+      if (code !== 0 && code !== 22120) health.blacklistFailed++;
       done({ code, msg, outcome: 'replied' });
     },
-    onerror: () => done({ code: null, msg: '', outcome: 'neterr' }),
+    onerror: failed,
+    ontimeout: failed,
   });
+  function failed() {
+    health.blacklistFailed++;
+    done({ code: null, msg: '', outcome: 'neterr' });
+  }
+  if (!sent) failed();
 }
 
-// 真正调接口拉黑（已确定 uid）。quiet=true 时不弹单条提示（批量/联合投稿场景由调用方汇总）。
-function doBlacklist(uid: string, upName: string, cb?: BlockCb, quiet?: boolean): void {
-  const label = upName || uid;
-  const addLocal = () => {
-    if (upName) setUidName(uid, upName);
-    // 批量(quiet) 不逐条存盘/重扫——由 doBlacklistMany.finish 统一一次 saveConfig+重扫，避免 N 次全页重扫卡顿。
-    if (quiet) pushUnique(CONFIG.block.uids, [String(uid)]);
-    else addToList(CONFIG.block.uids, String(uid));
-  };
+// 一次撤销仅对应一次成功新增。保留用户在操作之前已有的本地规则。
+const undoable = new Map<string, { operation: number; addedLocal: boolean; account: string }>();
+setUidListListener((uids) => {
+  if (!undoable.size) return;
+  const current = new Set(uids);
+  for (const [uid, record] of undoable) {
+    if (!current.has(uid)) record.addedLocal = false;
+  }
+});
+let serial = 0;
+const pending = new Set<string>();
+let runningBatch = false;
+export function accountBusy(): boolean {
+  return runningBatch || pending.size > 0;
+}
+export function canUndo(uid: string, operation?: number): boolean {
+  const record = undoable.get(uid);
+  return !!record && record.operation === operation && record.account === getCookie('DedeUserID') && !accountBusy();
+}
+
+export function doBlacklist(uid: string, upName: string, cb?: BlockCb, quiet = false): void {
+  if (pending.has(uid) || !/^[1-9]\d*$/.test(uid)) return cb?.(false, null);
+  pending.add(uid);
+  undoable.delete(uid);
+  const account = getCookie('DedeUserID');
+  const operation = ++serial;
   relationModify(uid, 5, ({ code, msg, outcome }) => {
-    // 本地屏蔽无条件落地：账号侧不管成没成，用户的意图都是「别再让我看到这个人」。
-    addLocal();
-    // 22120 = 已在黑名单，视作成功（幂等）
-    const ok = code === 0 || code === 22120;
-    // 成功拉黑写入屏蔽记录（单发/批量共用），让用户能看到“这次拉黑了谁”
-    if (ok) logBlocked('拉黑', { up: upName || (CONFIG.uidNames && CONFIG.uidNames[String(uid)]) || '', uid: String(uid) }, 'BL');
-    if (!quiet) {
-      if (outcome === 'noauth') toast(`未登录，已本地屏蔽「${label}」(未同步账号黑名单)`, 'warn');
-      else if (outcome === 'neterr') toast(`网络错误，已本地屏蔽：${label}`, 'error');
-      // 仅对「本次新拉黑(code 0)」提供撤销：22120 是此前就已在黑名单，撤销它可能误删用户早先的设置，故不提供。
-      else if (code === 0) toast(`已拉黑并同步账号黑名单：${label}（刷新后不再推荐）`, 'success', { label: '撤销', onClick: () => unblockUp(String(uid), upName) });
-      else if (code === 22120) toast(`「${label}」此前已在账号黑名单，已本地同步`, 'success');
-      else toast(`账号侧拉黑失败（${relErr(code) || msg || 'code ' + code}），已本地屏蔽：${label}`, 'warn');
+    pending.delete(uid);
+    if (upName) setUidName(uid, upName);
+    const addedLocal = !quiet && addToList(CONFIG.block.uids, uid);
+    const result = code === 0 ? 'added' : code === 22120 ? 'already' : code === null ? 'unknown' : 'failed';
+    const reason = { added:'新拉黑', already:'原已拉黑', failed:'账号拉黑失败', unknown:'账号结果未知' }[result];
+    if (result === 'added') {
+      undoable.set(uid, {operation, addedLocal, account});
+      if (undoable.size > BLOCKED_LOG_MAX) undoable.delete(undoable.keys().next().value!);
     }
-    cb?.(ok, code);
+    logBlockedEvent({ ...makeBlockEvent(reason, { uid, up: upName || CONFIG.uidNames[uid] }, 'BL'), operation, accountResult:result });
+    if (!quiet) {
+      const label = upName || uid;
+      if (result === 'added') toast('已拉黑并在本地屏蔽 ' + label, 'success',
+        { label:'撤销', onClick: () => confirmUnblock(uid, operation, upName, cb) });
+      else if (result === 'already') toast(label + ' 已在账号黑名单，已在本地屏蔽', 'success');
+      else toast((result === 'unknown' ? '账号结果未知，请先核对账号黑名单' :
+        (outcome === 'noauth' ? '未登录' : relErr(code) || msg || reason)) + '，已在本地屏蔽 ' + label, 'warn');
+    }
+    cb?.(result === 'added' || result === 'already', code);
   });
 }
 
-// 撤销拉黑（relation/modify act=6 取消拉黑）：账号侧移出黑名单 + 本地移出 block.uids（刷新后该 UP 恢复推荐）。
-// 给「不可逆账号写操作」一个可恢复路径：单条拉黑成功后的撤销 toast、面板屏蔽记录的撤销按钮共用。
-export function unblockUp(uid: string, upName?: string, cb?: BlockCb): void {
-  const label = upName || uid;
-  relationModify(uid, 6, ({ code, msg, outcome }) => {
-    removeFromList(CONFIG.block.uids, String(uid)); // 无论账号侧成败都移出本地屏蔽，避免界面与意图不一致
-    const ok = code === 0 && outcome === 'replied';
-    if (outcome === 'noauth') toast(`已移出本地屏蔽：${label}（未登录，账号黑名单未变动）`, 'warn');
-    else if (outcome === 'neterr') toast(`网络错误，已移出本地屏蔽：${label}`, 'error');
-    else toast(ok ? `已撤销拉黑：${label}（刷新后恢复推荐）` : `账号侧撤销失败（${relErr(code) || msg || 'code ' + code}），已移出本地屏蔽：${label}`, ok ? 'success' : 'warn');
-    cb?.(ok, code);
+export async function confirmUnblock(uid: string, operation: number, upName?: string, cb?: BlockCb) {
+  if (!canUndo(uid, operation)) return toast('此操作已失效或仍有账号操作在执行', 'warn');
+  const confirm = await confirmModal(
+    '撤销对「' + (upName || uid) + '」的拉黑？将从账号黑名单移除，仅移除本次新增且未被删除过的视频 UID 屏蔽。保留原有规则和评论屏蔽。',
+    {title:'撤销拉黑', okText:'撤销', danger:true}
+  );
+  if (confirm) unblockUp(uid, operation, upName, cb);
+}
+
+export function unblockUp(uid: string, operation: number, upName?: string, cb?: BlockCb): void {
+  const saved = undoable.get(uid);
+  if (!saved || !canUndo(uid, operation)) {
+    toast('此操作已失效，请核对账号黑名单', 'warn');
+    return cb?.(false, null);
+  }
+  pending.add(uid);
+  // 请求在途时继续追踪本地删除。pending 阻挡重复撤销。
+  relationModify(uid, 6, ({ code }) => {
+    pending.delete(uid);
+    if (code === 0) {
+      undoable.delete(uid);
+      if (saved.addedLocal) removeFromList(CONFIG.block.uids, uid);
+      toast('已撤销拉黑 ' + (upName || uid) + (saved.addedLocal ? '' : '，本地规则未变'), 'success');
+    } else {
+      if (code == null) undoable.delete(uid);
+      toast((code == null ? '撤销结果未知，请核对账号黑名单' : '撤销失败：' + (relErr(code) || code)) + '，本地规则未变', 'warn');
+    }
+    cb?.(code === 0, code);
   });
 }
 
@@ -173,20 +214,24 @@ export function unblockUp(uid: string, upName?: string, cb?: BlockCb): void {
 // 限速 + 抖动：批量比单发更保守，降低被风控概率；触发风控由 riskGuard 自动指数退避并在此暂停等待。
 const BL_DELAY = 900; // 每次之间基础间隔(ms)
 const BL_JITTER = 700; // 叠加随机抖动(ms)，降低规律性
-export function doBlacklistMany(targets: BlockTarget[], cb?: (r: BlockResult) => void, onProgress?: (p: BlockProgress) => void): BlockController {
+export function doBlacklistMany(targets: BlockTarget[], cb?: (r: BlockResult) => void, onProgress?: (p: BlockProgress) => void, valid: () => boolean = () => true): BlockController {
   const list: { uid: string; name: string }[] = [];
   const seen = new Set();
   for (const t of targets) {
     const uid = String((t && t.uid) || '');
-    if (uid && !seen.has(uid)) {
+    if (/^[1-9]\d*$/.test(uid) && !seen.has(uid)) {
       seen.add(uid);
       list.push({ uid, name: (t && t.name) || '' });
     }
   }
+  runningBatch = true;
+  const startUrl = location.href;
   let added = 0; // code 0：本次新写入账号黑名单
   let already = 0; // 22120：此前已在黑名单
   let done = 0;
   let i = 0;
+  const addedUids: string[] = [];
+  const alreadyUids: string[] = [];
   const failed: BlockFail[] = []; // 真正没拉成的
   let cancelled = false; // 用户点「停止」
   let finished = false; // 防止「取消」与在途回调重复收尾
@@ -207,6 +252,7 @@ export function doBlacklistMany(targets: BlockTarget[], cb?: (r: BlockResult) =>
   const finish = () => {
     if (finished) return;
     finished = true;
+    runningBatch = false;
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -216,14 +262,22 @@ export function doBlacklistMany(targets: BlockTarget[], cb?: (r: BlockResult) =>
       failed.forEach((f) => (byCode[String(f.code)] = (byCode[String(f.code)] || 0) + 1));
       log('批量拉黑失败按 code 分布：', byCode, failed);
     }
-    // 批量本地屏蔽（含失败降级项）已逐条 pushUnique 进 block.uids，这里统一一次存盘 + 重扫（避免逐条 N 次重扫）。
-    if (list.length) {
+    // 统一在结束时追加已处理的 UID。期间用户或其他标签页添加的规则归用户所有。
+    if (done) {
+      const existing = new Set(CONFIG.block.uids);
+      for (const { uid } of list.slice(0, done)) {
+        if (existing.has(uid)) continue;
+        CONFIG.block.uids.push(uid);
+        const record = undoable.get(uid);
+        if (record) record.addedLocal = true;
+      }
       saveConfig();
       emitRulesChanged();
     }
-    cb?.({ added, already, failed, total: list.length, done, cancelled });
+    cb?.({ added, already, addedUids, alreadyUids, failed, total: list.length, done, cancelled });
   };
   const next = () => {
+    if (location.href !== startUrl || !valid()) cancelled = true;
     if (cancelled || i >= list.length) return finish();
     // 熔断中：等退避窗口结束再继续，并把“暂停中 + 已完成进度”实时告知调用方（避免界面看起来无响应）
     if (riskGuard.blocked()) {
@@ -236,13 +290,17 @@ export function doBlacklistMany(targets: BlockTarget[], cb?: (r: BlockResult) =>
     doBlacklist(
       t.uid,
       t.name,
-      (s, code) => {
+      (_ok, code) => {
         done++;
-        if (code === 0) added++;
-        else if (code === 22120) already++;
-        else failed.push({ uid: t.uid, code });
+        if (code === 0) {
+          added++;
+          addedUids.push(t.uid);
+        } else if (code === 22120) {
+          already++;
+          alreadyUids.push(t.uid);
+        } else failed.push({ uid: t.uid, code });
         report(false);
-        if (cancelled) return finish(); // 停止：在途请求收尾后即结束，不再排下一个
+        if (cancelled || i >= list.length) return finish();
         timer = setTimeout(next, noCsrf ? 0 : BL_DELAY + Math.random() * BL_JITTER);
       },
       true
@@ -258,73 +316,6 @@ export function doBlacklistMany(targets: BlockTarget[], cb?: (r: BlockResult) =>
       if (timer) finish();
     },
   };
-}
-
-// 入口：info 至少含 up；优先用 uid，没有则用 bvid 反查；都没有才退回按 UP 名本地屏蔽。
-// 传 cardEl 时会先实时重抠一遍 DOM（避免用到首屏未渲染时缓存的空 uid）。
-export function blacklistUp(info: BlockSource, cb?: (ok: boolean) => void, cardEl: Element | null = null): void {
-  let uid = info && info.uid ? String(info.uid) : '';
-  let upName = (info && info.up) || '';
-  let bvid = (info && info.bvid) || '';
-  if (cardEl) {
-    const live = extractCardInfo(cardEl);
-    uid = uid || live.uid;
-    upName = upName || live.up;
-    bvid = bvid || live.bvid;
-  }
-  // 联合投稿：开了开关且能拿到 BV → 读取合作者名单，主作者 + 全部合作者一并拉黑
-  if (CONFIG.blacklistCollab && bvid) {
-    toast('正在读取联合投稿名单…');
-    fetchView(bvid, (d) => {
-      const targets: BlockTarget[] = [];
-      if (d && d.owner) targets.push({ uid: d.owner.mid, name: d.owner.name || '' });
-      if (d && Array.isArray(d.staff)) d.staff.forEach((s: any) => targets.push({ uid: s.mid, name: s.name || '' }));
-      if (!targets.length && uid) targets.push({ uid, name: upName });
-      if (!targets.length) {
-        if (upName) {
-          addToList(CONFIG.block.upNames, upName);
-          toast(`未能解析名单，已按 UP 名本地屏蔽：${upName}`);
-        } else {
-          toast('该卡片信息不足，无法拉黑');
-        }
-        cb?.(false);
-        return;
-      }
-      doBlacklistMany(targets, (r) => {
-        const ok = r.added + r.already;
-        toast(targets.length > 1 ? `联合投稿：已拉黑 ${ok}/${r.total} 位作者${r.failed.length ? `（失败 ${r.failed.length}）` : ''}` : `已拉黑：${targets[0].name || targets[0].uid}`);
-        cb?.(ok > 0);
-      });
-    });
-    return;
-  }
-  if (uid) {
-    doBlacklist(uid, upName, cb);
-    return;
-  }
-  if (bvid) {
-    toast('正在解析该 UP 的 UID…');
-    resolveUidByBvid(bvid, (rid, rname) => {
-      if (rid) {
-        doBlacklist(rid, rname || upName, cb);
-      } else if (upName) {
-        addToList(CONFIG.block.upNames, upName);
-        toast(`未能解析 UID，已按 UP 名本地屏蔽：${upName}`);
-        cb?.(false);
-      } else {
-        toast('未能解析该 UP，已跳过');
-        cb?.(false);
-      }
-    });
-    return;
-  }
-  if (upName) {
-    addToList(CONFIG.block.upNames, upName);
-    toast(`该卡片没拿到 UID/BV，已按 UP 名本地屏蔽：${upName}`);
-  } else {
-    toast('该卡片信息不足，无法拉黑');
-  }
-  cb?.(false);
 }
 
 // —— 从账号黑名单导回本地 ——
@@ -354,12 +345,16 @@ export function importAccountBlacklist(
   cb: (r: ImportBlacksResult | null) => void,
   onProgress?: (done: number, total: number, paused: boolean) => void
 ): void {
+  const account = getCookie('DedeUserID');
+  if (!/^[1-9]\d*$/.test(account)) return cb(null);
+  const current = () => getCookie('DedeUserID') === account;
   const uids: string[] = [];
   const names: Record<string, string> = {};
   let total = 0;
   let retries = 0;
 
   const finish = (truncated: boolean) => {
+    if (!current()) return cb(null);
     // 一次性写入 + 一次重扫：逐页写会让大名单期间页面反复重扫。
     const added = pushUnique(CONFIG.block.uids, uids);
     for (const uid of Object.keys(names)) setUidName(uid, names[uid]);
@@ -371,6 +366,7 @@ export function importAccountBlacklist(
   };
 
   const page = (pn: number) => {
+    if (!current()) return cb(null);
     if (pn > BLACKS_MAX_PAGES) return finish(true);
     // 熔断中先等：不然第 5 页触发风控后，第 6…60 页会照旧撞上去，把退避窗口撑得更长。
     if (riskGuard.blocked()) {
@@ -384,6 +380,7 @@ export function importAccountBlacklist(
       withCredentials: true,
       timeout: 12000,
       onload: (r) => {
+        if (!current()) return cb(null);
         let j: any = null;
         try {
           j = JSON.parse(r.responseText);
@@ -401,12 +398,12 @@ export function importAccountBlacklist(
         }
         // 未登录（-101）这类是确定性失败，重试没意义；如实返回 null 让调用方说人话，
         // 而不是把空名单当成「你的黑名单是空的」——那会让用户以为账号那边也没了。
-        if (!j || code !== 0 || !j.data) return cb(null);
+        if (!j || code !== 0 || !j.data || !Array.isArray(j.data.list)) return cb(null);
         retries = 0;
-        const list: any[] = Array.isArray(j.data.list) ? j.data.list : [];
+        const list: any[] = j.data.list;
         total = typeof j.data.total === 'number' ? j.data.total : total;
         for (const it of list) {
-          if (!it || it.mid == null) continue;
+          if (!/^[1-9]\d*$/.test(String(it?.mid))) return cb(null);
           const uid = String(it.mid);
           uids.push(uid);
           if (it.uname) names[uid] = String(it.uname);
@@ -414,7 +411,7 @@ export function importAccountBlacklist(
         onProgress?.(uids.length, total, false);
         // 拿满一页就还有下一页；不足一页说明到底了。不看 has_more——各接口对它的语义并不一致。
         if (list.length >= BLACKS_PAGE_SIZE) setTimeout(() => page(pn + 1), BLACKS_DELAY + Math.random() * BLACKS_JITTER);
-        else finish(false);
+        else finish(uids.length < total);
       },
       onerror: () => cb(null),
       ontimeout: () => cb(null),

@@ -4,7 +4,7 @@
 // 判死规则的四条自我约束（宁可少报，不能冤枉一条正在生效的规则）：
 //   1. 统计不满 OBSERVE_DAYS 一律不报（刚装上的人所有规则都还没命中）
 //   2. 联网维度在「精确过滤」关着时压根不会被求值 → 归「未启用」
-//   3. 只报用户自己名单里的规则（订阅里的删不掉，报了干着急）
+//   3. 订阅规则也列出：它们不能删，但可以单条停用（体检里直接给 ⏸）
 //   4. 用户自己停用的单独归类（它零命中是被按下去的）
 import { CONFIG, scheduleStatsSave } from './config';
 import { enumerateRules } from './match/engine';
@@ -46,7 +46,7 @@ export function ruleHealth(): RuleHealth {
   const inactive: RuleRef[] = [];
   const disabled: RuleRef[] = [];
   for (const r of refs) {
-    if (!r.own || stats[r.key]) continue;
+    if (stats[r.key]) continue;
     // 停用的规则当然不会命中——那是用户自己按下的。把它混进「死规则」等于反过来劝人删掉
     // 一条他刚决定先留着观察的规则。
     if (r.disabled) disabled.push(r);

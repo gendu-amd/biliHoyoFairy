@@ -9,6 +9,10 @@ import type { FieldModel } from './types';
 
 // 本次渲染还能为多少个缺名字的 UID 发请求。放模块级而非穿参：decorate 的签名是公共契约。
 let nameBudget = 0;
+function showAdded(added: number, total: number): void {
+  if (total === 1) toast(added ? '已添加规则' : '规则已存在');
+  else toast(`新增 ${added} 条，跳过 ${total - added} 条`);
+}
 export function resetNameBudget(): void {
   nameBudget = NAME_RESOLVE_MAX;
 }
@@ -38,21 +42,20 @@ export function chipModel(arr: string[], groupMode = false, path?: string): Fiel
       if (groupMode) {
         const parts = raw.split(/[+,，、\s]+/).map((s: string) => s.trim()).filter(Boolean);
         if (parts.length < 2) {
-          toast('组合标签至少要 2 个，如：原神 鸣潮');
+          toast('请至少输入两个标签，例如「旅行 摄影」');
           return false;
         }
         if (addToList(arr, parts.join('+'))) {
-          toast(`已添加组合：${parts.join(' & ')}`);
+          toast(`已添加组合标签 · ${parts.join('、')}`);
           return true;
         }
-        toast('该组合已存在');
+        toast('该规则已存在');
         return false;
       }
       const parts = splitRuleInput(raw);
       if (!parts.length) return false;
       const added = addEntries(parts.map((v) => ({ arr, value: v })));
-      if (added) toast(`已添加 ${added} 条${parts.length > added ? `（${parts.length - added} 条已存在）` : ''}`);
-      else toast('均已存在，未重复添加');
+      showAdded(added, parts.length);
       return true;
     },
     decorate: (entry, chip, txt) => {
@@ -67,6 +70,7 @@ export function chipModel(arr: string[], groupMode = false, path?: string): Fiel
 // 「UP 名 + UID」合一：纯数字→uids，否则→names；UID chip 异步解析显示名。
 export function upModel(names: string[], uids: string[], namePath?: string, uidPath?: string): FieldModel {
   return {
+    people: 'mixed',
     count: () => names.length + uids.length,
     entries: () =>
       names
@@ -79,7 +83,7 @@ export function upModel(names: string[], uids: string[], namePath?: string, uidP
       const parts = splitRuleInput(raw);
       if (!parts.length) return false;
       const added = addEntries(parts.map((v) => ({ arr: /^\d+$/.test(v) ? uids : names, value: v })));
-      toast(added ? `已添加 ${added} 条` : '均已存在，未重复添加');
+      showAdded(added, parts.length);
       return true;
     },
     // UID 条目按数字和解析出的 UP 名都能搜到——用户记得住的是名字，不是一串数字。
@@ -90,10 +94,9 @@ export function upModel(names: string[], uids: string[], namePath?: string, uidP
         return;
       }
       const nm = CONFIG.uidNames[String(entry.value)];
-      txt.textContent = nm || entry.value;
-      chip.classList.add('uidchip');
-      chip.title = 'UID ' + entry.value + (nm ? '' : nameBudget > 0 ? '（正在解析名称…）' : '（名单过长，本次未解析名称）');
-      if (!nm && nameBudget > 0) {
+      txt.textContent = nm || 'UID ' + entry.value;
+      chip.title = 'UID ' + entry.value + (nm || !CONFIG.apiFilters ? '' : nameBudget > 0 ? ' · 正在查询名称' : ' · 暂未查询名称');
+      if (!nm && CONFIG.apiFilters && nameBudget > 0) {
         nameBudget--;
         fetchCard(entry.value, (d) => {
           const name = d && d.card && d.card.name;
@@ -107,5 +110,15 @@ export function upModel(names: string[], uids: string[], namePath?: string, uidP
   };
 }
 
-// 通用控件绑定器：把「读配置 → 回填控件」与「控件变更 → 存盘 + 回调」收敛到一处。
-// 支持 checkbox / select / number。obj 为目标对象（CONFIG / CONFIG.block / CONFIG.comment）。
+// 独立的姓名和 UID 名单保留各自的输入语义。只读已有名称缓存，不额外联网。
+export function personModel(arr: string[], path: string, uid: boolean): FieldModel {
+  return {
+    ...chipModel(arr, false, path),
+    people: uid ? 'uid' : 'name',
+    texts: (entry) => uid ? [String(entry.value), CONFIG.uidNames[entry.value] || ''] : [String(entry.value)],
+    decorate: (entry, chip, txt) => {
+      txt.textContent = uid ? CONFIG.uidNames[entry.value] || 'UID ' + entry.value : entry.value;
+      if (uid) chip.title = 'UID ' + entry.value;
+    },
+  };
+}

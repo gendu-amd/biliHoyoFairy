@@ -1,8 +1,10 @@
 // 全局常量：存储键、DOM 标记属性、风控码、内置名单等。纯数据、无副作用、无依赖（L0 叶子）。
 
-// 单一来源：直接读脚本头 @version，避免与常量双写漂移。
+import { version } from './meta.js';
+
+// 管理器未提供版本信息时退回构建版本。
 export const VERSION: string =
-  (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.0.1';
+  (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || version;
 
 export const STORE_KEY = 'bfb_config_v2';
 // 存档解析失败时原始内容另存到这里等人工抢救。不带版本号——它本来就没有可信的结构版本。
@@ -21,6 +23,7 @@ export const SHRINK_ALERT_MIN = 5;
 export const SCHEMA_VERSION = 1;
 // 订阅拉取结果缓存：{ [url]: { meta, rules, lastSync, ok, count, error } }
 export const SUB_STORE_KEY = 'bfb_subs_v1';
+export const REPO_URL = 'https://github.com/gendu-amd/biliHoyoFairy';
 export const BLACKLIST_MANAGE_URL = 'https://account.bilibili.com/account/blacklist';
 
 // DOM 标记属性（集中常量，避免散落硬编码改一处漏一处）。
@@ -46,6 +49,9 @@ export const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 // 放在一起是因为要一起权衡：存盘太频伤磁盘、太疏丢配置；日志留太多吃内存、太少看不到刚才拦了什么。
 // 各模块自己的缓存上限仍留在原地（那是实现细节，不是预算）。
 export const BLOCKED_LOG_MAX = 300; // 本次会话屏蔽记录条数上限
+// 当前路由的接口拦截候选按 BV 号缓存，缺少 BV 时使用 UID 和标题。
+// 与展示日志分别限量，同一作者的多个视频可逐条复核放行状态。
+export const BLOCKED_TARGET_MAX = 1000;
 export const SAVE_DEBOUNCE_MS = 1200; // 配置存盘防抖
 // 多标签页同步：收到别的标签页写入后，等这么久再整份采纳（对面连改几条规则时只重载一次）。
 // 要明显短于 SAVE_DEBOUNCE_MS，否则本页在采纳之前就可能先把旧快照写回去。

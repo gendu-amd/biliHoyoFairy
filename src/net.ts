@@ -164,7 +164,7 @@ const RCMD_RE = /\/x\/web-interface\/(wbi\/)?index\/top\/feed\/rcmd/;
 NET.addPost(filterFeedJson);
 // 注册「增大首页推荐请求数」preFn（默认关，opt-in）：拦截层会删项，调大 ps 可让信息流删后仍饱满。
 NET.addPre((url) => {
-  if (!CONFIG.boostFeedLoad) return;
+  if (!CONFIG.enabled || !CONFIG.boostFeedLoad) return;
   if (RCMD_RE.test(url) && /[?&]ps=\d+/.test(url)) {
     return url.replace(/([?&]ps=)\d+/, '$1' + 30);
   }
@@ -195,6 +195,7 @@ export function installNetworkHooks(): void {
       const p = origFetch.call(this, input2, init);
       health.noteRequest(url);
       if (!isFeedUrl(url)) return p;
+      const route = location.href;
       health.feedMatched++;
       return p.then((resp: Response) =>
         resp
@@ -202,7 +203,8 @@ export function installNetworkHooks(): void {
           .json()
           .then((json: any) => {
             // 无命中删项：原样返回真实响应，保留 url/type/redirected 等元信息，且不重序列化
-            if (!NET.runJson(url, json)) return resp;
+            // SPA 换页后才到达的结果不能进入新页面的批量候选。
+            if (route !== location.href || !NET.runJson(url, json)) return resp;
             // 有删项才重建响应：剔除 content-encoding/length（正文已是明文 JSON，旧头会误导消费者）
             const h = new Headers(resp.headers);
             h.delete('content-encoding');
@@ -245,11 +247,12 @@ export function installNetworkHooks(): void {
       const url2 = typeof url === 'string' ? rewriteRequestUrl(url) : url;
       health.noteRequest(url2);
       if (isFeedUrl(url2)) {
+        const route = location.href;
         health.feedMatched++;
         // 同一次响应只过滤一次：responseText 与 response(text 型) 共用这份文本 memo，
         // 避免消费者同时读两者时过滤跑两遍、导致计数与屏蔽记录翻倍。
         const filteredText = (getRaw: () => string): string => {
-          if (self.__bfbText === undefined) self.__bfbText = computeFilteredText(url2, getRaw());
+          if (self.__bfbText === undefined) self.__bfbText = route === location.href ? computeFilteredText(url2, getRaw()) : getRaw();
           return self.__bfbText;
         };
         if (dText && dText.get) {
@@ -273,7 +276,7 @@ export function installNetworkHooks(): void {
                 if (self.__bfbResp === undefined) {
                   const orig = dResp.get!.call(self);
                   try {
-                    if (orig && typeof orig === 'object') NET.runJson(url2, orig); // 原地删项
+                    if (route === location.href && orig && typeof orig === 'object') NET.runJson(url2, orig); // 原地删项
                     self.__bfbResp = orig;
                   } catch (e) {
                     self.__bfbResp = orig;

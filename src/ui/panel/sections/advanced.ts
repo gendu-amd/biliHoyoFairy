@@ -12,7 +12,7 @@ export const advancedSection: PanelSection = {
     num.className = 'sec';
     // 三项各自独立、互不依赖：任一命中即屏蔽，不是「同时满足」。
     // 每行两端都可以只填一边（单向阈值），也可以两边都填（区间外屏蔽）。
-    num.innerHTML = `<label>数值阈值</label>
+    num.innerHTML = `<label>数值范围</label><div class="stat">0 表示不限。任一项超出范围就会屏蔽。</div>
       <table class="numgrid">
         <tr><th></th><th>低于则屏蔽</th><th>高于则屏蔽</th></tr>
         <tr>
@@ -31,7 +31,7 @@ export const advancedSection: PanelSection = {
           <td><input type="number" id="bfb-dmax" min="0" step="1"><span class="u">秒</span></td>
         </tr>
       </table>
-      <div class="hint">留空或 0 = 该项不启用。三项<b>各自独立</b>，任一命中即屏蔽；同一行两端都填则表示「区间之外的屏蔽」。<br>⚠ <b>点赞数</b>需要额外说明：B 站的卡片上并不显示点赞数。信息流接口<b>有时</b>会带这个字段、有时不带（各接口不一，也会变），带的时候刷新后即可生效；<b>不带的时候这两条规则在信息流上是不生效的</b>。要让它们稳定生效，请打开下方的<b>「精确过滤」</b>——它会按需读取视频详情把点赞数补齐，对所有页面、包括已经显示出来的卡片都有效。当前接口到底给没给，看「工具 → 🩺 运行自检」里的「其中带点赞数 N」。</div>`;
+      <div class="hint">缺少点赞数据时跳过点赞条件。可开启联网过滤补充数据。</div>`;
     host.appendChild(num);
     const numOpts = { number: true, after: rescanAfterRuleChange };
     bindControl(num, 'bfb-minviews', CONFIG.block, 'minViews', numOpts);
@@ -41,14 +41,24 @@ export const advancedSection: PanelSection = {
     bindControl(num, 'bfb-dmin', CONFIG.block, 'minDuration', { ...numOpts, int: true });
     bindControl(num, 'bfb-dmax', CONFIG.block, 'maxDuration', { ...numOpts, int: true });
 
+    const age = document.createElement('div');
+    age.className = 'sec';
+    age.innerHTML = `<label>发布时间</label>
+      <div class="switch" style="font-weight:400">发布超过 <input type="number" id="bfb-maxage" min="0" step="1" style="width:64px"> 天则屏蔽</div>
+      <div class="switch" style="font-weight:400">发布不足 <input type="number" id="bfb-minage" min="0" step="1" style="width:64px"> 天则屏蔽</div>
+      <div class="hint">填 0 表示不限。没有发布时间的视频会跳过此条件。</div>`;
+    host.appendChild(age);
+    bindControl(age, 'bfb-maxage', CONFIG.block, 'maxAgeDays', { ...numOpts, int: true });
+    bindControl(age, 'bfb-minage', CONFIG.block, 'minAgeDays', { ...numOpts, int: true });
+
     const spam = document.createElement('div');
     spam.className = 'sec';
     // 营销号是**复合**条件（低赞率 + 高播放同时成立），跟上面那张表的「各自独立」语义不同，
     // 混在一起会让人以为那些行之间也是「且」。单独一块，语义自明。
-    spam.innerHTML = `<label>营销号识别</label>
+    spam.innerHTML = `<label>低点赞率过滤</label>
       <div class="switch" style="font-weight:400">点赞率低于 <input type="number" id="bfb-spamratio" min="0" max="100" step="0.1" style="width:56px"> %
         <b>且</b> 播放量 ≥ <input type="number" id="bfb-spamviews" min="0" step="1" style="width:56px"> 万</div>
-      <div class="hint">两个条件<b>同时</b>成立才判为营销号——搬运号常表现为「高播放、极低赞」。填 0 不启用。它同样依赖点赞数，生效条件与上面那条一致。</div>`;
+      <div class="hint">同时满足两个条件才会屏蔽。点赞率填 0 表示关闭。</div>`;
     host.appendChild(spam);
     bindControl(spam, 'bfb-spamratio', CONFIG.block, 'spamLikeRatio', numOpts);
     bindControl(spam, 'bfb-spamviews', CONFIG.block, 'spamMinViews', { ...numOpts, int: true });
@@ -56,26 +66,53 @@ export const advancedSection: PanelSection = {
     const feed = document.createElement('div');
     feed.className = 'sec';
     feed.innerHTML = `<label>信息流加载</label>
-      <div class="switch"><input type="checkbox" id="bfb-boost"> 增大首页推荐每批加载数量</div>
-      <div class="hint">每批多取一些视频，删除命中项后信息流更饱满，下次加载生效。<br>⚠ B 站推荐接口大多已带 <b>WBI 签名</b>（签名覆盖全部参数），这类接口上本功能<b>不会生效</b>——脚本跳过改写而不是把请求改坏。</div>`;
+      <label class="switch"><input type="checkbox" id="bfb-boost"> 增加首页每次加载的视频数量</label>
+      <div class="hint">从下次加载开始生效。部分页面不支持调整加载数量。</div>`;
     host.appendChild(feed);
     bindControl(feed, 'bfb-boost', CONFIG, 'boostFeedLoad');
+
+    const search = document.createElement('div');
+    search.className = 'sec';
+    search.innerHTML = `<label>搜索页</label>
+      <div class="switch">结果过滤 <select id="bfb-search-mode" aria-label="搜索结果过滤">
+        <option value="global">沿用全局规则</option>
+        <option value="exempt">跳过与搜索词相同的标题关键词</option>
+        <option value="off">关闭搜索结果过滤</option>
+      </select></div>
+      <div class="hint">同词豁免仅适用于普通标题关键词。其他规则仍生效。</div>
+      <label class="switch"><input type="checkbox" id="bfb-search-strict"> 严格搜索 · 要求包含全部搜索词</label>
+      <div class="hint">关闭搜索结果过滤时，严格搜索也会暂停。更改后请刷新搜索页。</div>`;
+    host.appendChild(search);
+    const syncSearch = () => { q<HTMLInputElement>(search, '#bfb-search-strict').disabled = CONFIG.searchMode === 'off'; };
+    bindControl(search, 'bfb-search-mode', CONFIG, 'searchMode', {after: () => { syncSearch(); rescanAfterRuleChange(); }});
+    syncSearch();
+    bindControl(search, 'bfb-search-strict', CONFIG, 'searchStrict', { after: rescanAfterRuleChange });
 
     const api = document.createElement('div');
     api.className = 'sec api';
     api.innerHTML = `
-      <label>🛰 精确过滤</label>
-      <div class="switch"><input type="checkbox" id="bfb-api"> <b>启用精确过滤</b></div>
-      <div class="hint">按需读取视频标签、UP 简介等数据来判断，命中时会略有延迟；不开启则完全不联网。</div>
+      <label>联网过滤</label>
+      <label class="switch"><input type="checkbox" id="bfb-api"> <b>启用联网过滤</b></label>
+      <div class="hint">按需向 B 站查询视频和 UP 主资料。订阅、名单导入和账号操作可单独联网。</div>
       <div id="bfb-api-body" style="margin-top:6px">
-        <div class="switch"><input type="checkbox" id="bfb-charging"> 屏蔽充电专属视频</div>
+        <label class="switch"><input type="checkbox" id="bfb-charging"> 屏蔽充电专属视频</label>
+        <label style="margin-top:10px">作者条件</label>
+        <div class="switch" style="font-weight:400">等级低于 <input type="number" id="bfb-up-level" min="0" max="6" style="width:48px"> 级</div>
+        <div class="switch" style="font-weight:400">粉丝低于 <input type="number" id="bfb-up-fans" min="0" step="100" style="width:72px"> 人</div>
+        <div class="switch" style="font-weight:400">注册不足 <input type="number" id="bfb-up-age" min="0" step="1" style="width:56px"> 天</div>
+        <div class="switch" style="font-weight:400">屏蔽条件
+          <select id="bfb-up-mode">
+            <option value="all">满足所有已设置的条件</option>
+            <option value="any">任一条件满足</option>
+          </select>
+        </div>
+        <div class="hint">填 0 表示不限。要求满足所有条件时，资料不全的作者会跳过。</div>
       </div>`;
     host.appendChild(api);
     const apiBody = q(api, '#bfb-api-body');
-    // 未启用精确过滤时把子项置灰禁用：这些开关不联网就不会生效，直接可点会造成「设了没用」的误解
+    // 未启用精确过滤时收起子项：这些开关不联网就不会生效，直接可点会造成「设了没用」的误解
     const syncApiBody = () => {
-      apiBody.style.opacity = CONFIG.apiFilters ? '1' : '.4';
-      apiBody.style.pointerEvents = CONFIG.apiFilters ? 'auto' : 'none';
+      apiBody.hidden = !CONFIG.apiFilters;
     };
     bindControl(api, 'bfb-api', CONFIG, 'apiFilters', {
       after: () => {
@@ -84,6 +121,11 @@ export const advancedSection: PanelSection = {
       },
     });
     bindControl(api, 'bfb-charging', CONFIG, 'hideCharging', { after: rescanAfterRuleChange });
+    const upNum = { number: true, int: true, after: rescanAfterRuleChange };
+    bindControl(apiBody, 'bfb-up-level', CONFIG.block, 'minUpLevel', upNum);
+    bindControl(apiBody, 'bfb-up-fans', CONFIG.block, 'minUpFans', upNum);
+    bindControl(apiBody, 'bfb-up-age', CONFIG.block, 'minUpAgeDays', upNum);
+    bindControl(apiBody, 'bfb-up-mode', CONFIG.block, 'upProfileMode', { after: rescanAfterRuleChange });
     syncApiBody();
   },
 };

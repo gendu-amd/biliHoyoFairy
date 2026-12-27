@@ -4,7 +4,7 @@
 // 刻意不用「先 CSS 蒙住 feed、判完再放出来」：那要赌脚本不出错，本层一抛异常用户就对着空白首页。
 // 现方案只隐藏肯定命中的卡，脚本挂掉退化成「不过滤」而非「看不见内容」。
 
-import { scanAll } from './dom';
+import { scanAll, invalidateReusedCard } from './dom';
 import { addShadowRoot, pruneShadowRoots, setShadowRootHandler } from './shadow';
 import { isCommentTag } from './selectors';
 import { scheduleCommentScan } from './comments';
@@ -62,7 +62,7 @@ export function createScanScheduler(deps: SchedulerDeps): ScanScheduler {
 let installed = false;
 
 // 必须在 document-start 装：等到 DOMContentLoaded 再看，首屏 SSR 的卡早就画在屏幕上了。
-export function startScanner(): void {
+export function startScanner(onCardRoot?: (root: ShadowRoot) => void): void {
   if (installed) return;
   installed = true;
 
@@ -76,7 +76,13 @@ export function startScanner(): void {
     safe('observer', (muts: MutationRecord[]) => {
       let touched = false;
       for (const m of muts) {
-        if (!m.addedNodes || !m.addedNodes.length) continue;
+        if (m.type === 'attributes') {
+          if (m.target instanceof HTMLAnchorElement && invalidateReusedCard(m.target)) touched = true;
+          continue;
+        }
+        if (!m.addedNodes.length) continue;
+        if (m.target instanceof Element && m.target.closest('#bfb-panel,#bfb-badge,#bfb-toasts,.bfb-modal-back')) continue;
+        if (m.target instanceof Element && m.target !== document.body) invalidateReusedCard(m.target);
         touched = true;
         for (const n of m.addedNodes) {
           const el = n as Element;
@@ -91,7 +97,8 @@ export function startScanner(): void {
   );
   // 观察 document 本身而非 <html>/<body>：document-start 时 body 一定不存在，
   // 观察 Document 节点没有这个前提，避免「元素还没生成 → 观察器没装上 → DOM 层整层静默失效」。
-  observer.observe(document, { childList: true, subtree: true });
+  const options = { childList: true, subtree: true, attributeFilter: ['href'] };
+  observer.observe(document, options);
 
   // 每个 shadow root 单独观察：影子树内部的变动不冒泡到 document 级观察器。
   // 注册要在任何采集之前——setShadowRootHandler 会对已收集的 root 补跑。
@@ -102,7 +109,8 @@ export function startScanner(): void {
   setShadowRootHandler((root) => {
     const target = root.host && isCommentTag(root.host.tagName) ? cmtObserver : observer;
     try {
-      target.observe(root, { childList: true, subtree: true });
+      if (target === observer && root.mode === 'open' && root.host.id !== 'bfb-overlay-host') onCardRoot?.(root);
+      target.observe(root, target === cmtObserver ? {childList:true,subtree:true} : options);
     } catch (e) {
       /* 个别 root 观察失败不影响其它 */
     }

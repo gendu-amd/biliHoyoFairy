@@ -10,6 +10,7 @@
 export type PanelGroups = Record<string, HTMLElement>;
 
 export interface PanelCtx {
+  go: (tab: string, selector?: string, filter?: string) => void;
   panel: HTMLElement; // 面板根节点
   groups: PanelGroups; // 各 Tab 的内容容器
   rerender: () => void; // 重建整个面板并保持打开（改动了会影响其它分区展示时调用）

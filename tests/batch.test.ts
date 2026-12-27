@@ -18,13 +18,22 @@ describe('parseNameList：名单批量解析', () => {
     expect(r.uids).toEqual(['123']);
     expect(r.names).toEqual(['某营销号', '第二个']);
   });
+  it('JSON 名单保留数字名称和空格，拒绝将配置、混合订阅或错误页拆成账号', () => {
+    expect(parseNameList('{"rules":{"uids":["1","1"],"upNames":["12345","作者 123"]}}')).toEqual({
+      uids: ['1'], names: ['12345', '作者 123'],
+    });
+    for (const raw of ['uid:0', 'uid: 123', 'up: 123', '000', '<html> 123', '{"config":{}}',
+      '{"rules":{"uids":["1"],"keywords":["234"]}}', '{"rules":{"uids":[1]}}', 'kw:关键词 123'])
+      expect(() => parseNameList(raw)).toThrow();
+  });
   it('UID 去重，名称不去重', () => {
     const r = parseNameList('123456 123456 原神 原神');
     expect(r.uids).toEqual(['123456']);
     expect(r.names).toEqual(['原神', '原神']);
   });
   it('跳过 ! # 注释行首；空白安全', () => {
-    expect(parseNameList('!comment #note 原神')).toEqual({ uids: [], names: ['原神'] });
+    expect(parseNameList('!comment #note 原神')).toEqual({ uids: [], names: [] });
+    expect(parseNameList('  # 日期 20261227\n! 记录 54321\nuid:67890 # 数字 456')).toEqual({ uids: ['67890'], names: [] });
     expect(parseNameList('   ')).toEqual({ uids: [], names: [] });
     expect(parseNameList('')).toEqual({ uids: [], names: [] });
   });

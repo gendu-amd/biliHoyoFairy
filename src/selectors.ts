@@ -1,7 +1,7 @@
 // B 站 DOM 选择器登记表（L0 叶子：纯数据、无依赖、无副作用）。
 //
 // 为什么单独一个文件：B 站前端改版时失效的永远是这些字符串，而它们原先散落在
-// page / cardinfo / dom / hotsearch / comments 五个文件里，改一处漏一处。
+// page / cardinfo / dom / stylehide / comments 五个文件里，改一处漏一处。
 // 现在「B 站换了类名」这件事只需要改这一个文件——各消费方只 import，不再自己写选择器。
 //
 // 维护约定：
@@ -43,7 +43,8 @@ export const CELL_CONTAINERS = [
   'div.feed-card', // 首页信息流网格项（.container 的直接子元素，必须优先）
   'div.floor-single-card', // 首页「直播推荐」单卡的带宽高占位外层，只隐内层会留黑框
   'div.bili-feed-card', // 兜底：无外层 .feed-card 的场景（旧版式/其它信息流）
-  'div.video-card-container', // BewlyCat 的网格项（内层才是 .video-card）；不登记会留空洞
+  'div.video-card-slot', // BewlyCat 新版外层网格项，优先于内层容器
+  'div.video-card-container', // 旧版回退
 ];
 // 护栏名单：这些是页面级大容器，隐藏它们会连带删掉无限滚动的加载哨兵。
 export const UNSAFE_HIDE_CONTAINERS = '.container, .feed2, .bili-feed4, #i_cecream, #app, .bili-header';
@@ -96,6 +97,11 @@ export const LIVE_CARD_SELECTOR = '.bili-live-card, [class*="live-card"]';
 export const AD_CARD_SELECTOR =
   '.bili-video-card__info--ad,a[href*="cm.bilibili.com"],a[href*="//mall.bilibili.com"],a[href*="specialRecommendByOp"]';
 
+// —— 首页信息流整宽推广单卡（用一段 display:none 样式整体隐藏）——
+// 官方运营位（番剧/课程/活动等整宽大卡）。.floor-single-card 是网格项本身，
+// 隐藏它不会留空洞；:has(.badge) 只在带角标的推广位上命中。
+export const FLOOR_BADGE_CARD_SELECTOR = '.floor-single-card:has(.badge)';
+
 // —— 搜索面板热搜榜（用一段 display:none 样式整体隐藏）——
 export const HOTSEARCH_SELECTORS = [
   '.trending',
@@ -105,6 +111,27 @@ export const HOTSEARCH_SELECTORS = [
   '.center-search-container [class*="trending"]',
   '.search-panel [class*="trending"]',
   '.history-panel [class*="trending"]',
+];
+
+// —— 评论区右键目标分类 ——
+// 评论正文右键应保留浏览器原生菜单（复制/翻译/搜索）；只有用户名/头像/时间等头部区域
+// 才弹脚本菜单。选择器放这里，B 站改版只改这一处。
+export const COMMENT_HEADER_SELECTORS = [
+  '#user-name',
+  '[class*="user-name"]',
+  '[class*="userinfo"]',
+  '[class*="user-info"]',
+  '#pubdate',
+  'bili-avatar',
+  '[class*="avatar"]',
+];
+export const COMMENT_BODY_SELECTORS = [
+  '#comment-content',
+  '[class*="reply-content"]',
+  '[class*="comment-content"]',
+  '[class*="sub-reply"]',
+  'bili-rich-text',
+  '[class*="rich-text"]',
 ];
 
 // —— 评论区 Web Component 标签名 —— 值 = 是否为楼中楼（影响“回复 @x:”前缀的剥离）。

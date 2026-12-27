@@ -24,9 +24,9 @@ export const ioSection: PanelSection = {
   render(host, ctx) {
     const io = document.createElement('div');
     io.className = 'sec';
-    io.innerHTML = `<label>规则配置导入 / 导出（备份、分享给他人）</label>
-      <div class="toolbar"><button class="act" id="bfb-export">⬇ 导出为文件</button><button class="act ghost" id="bfb-import">⬆ 从文件导入</button><button class="act ghost" id="bfb-export-sub">📤 导出为订阅名单</button></div>
-      <div class="hint">导出全部规则与开关（不含统计与个人偏好）；导入时规则取<b>并集</b>，开关以导入值为准。<br>「导出为订阅名单」生成订阅格式文件——传到公开 URL，别人填进「规则订阅」即可订阅并自动更新。</div>`;
+    io.innerHTML = `<label>导入与导出</label>
+      <div class="toolbar"><button class="act" id="bfb-export">导出为文件</button><button class="act ghost" id="bfb-import">从文件导入</button><button class="act ghost" id="bfb-export-sub">导出为订阅名单</button></div>
+      <div class="hint">导入会合并规则，按文件更新开关。导出不含统计和个人偏好。分享前请检查名单中的个人信息。</div>`;
     host.appendChild(io);
 
     q(io, '#bfb-export').onclick = () => {
@@ -40,7 +40,7 @@ export const ioSection: PanelSection = {
     };
 
     q(io, '#bfb-export-sub').onclick = () => {
-      promptModal('给这份名单起个标题（订阅者会看到）：', { title: '导出为订阅名单', placeholder: '如：抗黑潮公共名单', okText: '导出' }).then((input) => {
+      promptModal('仅导出本地视频黑名单中已启用的订阅规则。请输入名单标题。', { title: '导出为订阅名单', placeholder: '例如 旅行视频规则', okText: '导出' }).then((input) => {
         const title = (input || '').trim();
         if (input === null) return; // 取消
         const blob = new Blob([exportSubscription(title)], { type: 'application/json' });
@@ -49,7 +49,7 @@ export const ioSection: PanelSection = {
         a.download = `biliHoyoFairy-blocklist-${new Date().toISOString().slice(0, 10)}.json`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-        toast('已导出订阅名单文件，传到公开 URL 后即可被订阅', 'success');
+        toast('已导出订阅名单，分享前请检查内容', 'success');
       });
     };
 
@@ -64,13 +64,16 @@ export const ioSection: PanelSection = {
         r.onload = () => {
           try {
             const parsed = JSON.parse(String(r.result || ''));
-            const raw = parsed && parsed.config ? parsed.config : parsed;
+            if (parsed?.rules && !parsed.config)
+              return toast('这是订阅名单，请使用「规则订阅」或「批量处理名单」', 'warn');
+            const raw = parsed?.config ?? parsed;
             if (!raw || typeof raw !== 'object') throw new Error('bad');
             // 先按存档结构版本迁移（可能是老版本导出的文件），再按 DEFAULT_CONFIG 形状清洗：
             // 未知键、类型不符的值、数组里的非字符串元素一律丢弃。
             const incoming = sanitizeConfigInput(migrateConfig(raw));
             NON_PORTABLE.forEach((k) => delete incoming[k]);
-            delete incoming.schemaVersion; // 版本号跟本机存档走，不由导入文件决定
+            delete incoming.schemaVersion;
+            if (!Object.keys(incoming).length) return toast('未找到可导入的规则配置', 'warn');
             // 先合并到副本并校验结构，避免坏配置原地写坏 CONFIG 并被持久化
             const draft = structuredClone(CONFIG);
             mergeImport(draft, incoming);
@@ -82,7 +85,8 @@ export const ioSection: PanelSection = {
             ctx.rerender();
             toast('已导入并合并规则配置');
           } catch (e) {
-            toast('导入失败：文件不是有效的配置 JSON');
+            if (e instanceof RangeError) return toast(e.message, 'warn');
+            toast('无法读取文件，请选择有效的 JSON 配置文件', 'error');
           }
         };
         r.readAsText(f);

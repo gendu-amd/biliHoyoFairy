@@ -1,22 +1,36 @@
 // 拦截统计与屏蔽记录（纯计数 + 环形日志）。命中后通过注入的监听器通知 UI（更新角标 / 刷新面板），
 // 自身不直接依赖 UI，避免环。拦截层（无 card）与 DOM 层共用。
+import type { CardInfo } from './cardinfo';
 import { CONFIG, scheduleStatsSave } from './config';
 import { log } from './logging';
-import { BLOCKED_LOG_MAX } from './constants';
-
-export interface BlockedEntry {
-  title: string;
-  up: string;
-  uid: string;
-  bvid: string;
-  link: string;
-  src: string; // NET=网络拦截层（渲染前删项）/ DOM=兜底隐藏 / CMT=评论 / BL=拉黑
-  reason: string;
-  t: number;
-}
+import { BLOCKED_LOG_MAX, BLOCKED_TARGET_MAX } from './constants';
+import { makeBlockEvent, type BlockEvent, type BlockSource } from './block-event';
 
 // 本次会话屏蔽记录（最新在前，上限 BLOCKED_LOG_MAX）。
-export const blockedLog: BlockedEntry[] = [];
+export const blockedLog: BlockEvent[] = [];
+
+// 只缓存网络删除的原始判定输入。DOM 目标由用户发起操作时实时读取。
+// 同一作者多个 BV 必须分别保留，避免放行单个视频后无法重判其余视频。
+const blockedTargets = new Map<string, CardInfo>();
+let page = '';
+
+export function clearBlockedTargets(): void {
+  blockedTargets.clear();
+  page = location.href;
+}
+
+export function networkCandidates(): CardInfo[] {
+  if (page !== location.href) clearBlockedTargets();
+  return Array.from(blockedTargets.values());
+}
+
+function rememberBlockedTarget(info: CardInfo): void {
+  if (page !== location.href) clearBlockedTargets();
+  const key = info.bvid || (info.uid ? 'u:' + info.uid + ':' + info.title : '');
+  if (!key) return;
+  blockedTargets.set(key, {...info});
+  if (blockedTargets.size > BLOCKED_TARGET_MAX) blockedTargets.delete(blockedTargets.keys().next().value!);
+}
 
 // 本次会话计数（live binding；面板与启动汇总读取，清零用 setSessionBlocked）。
 export let sessionBlocked = 0;
@@ -51,17 +65,9 @@ function bumpRuleStat(reason: string): void {
   CONFIG.ruleStats[reason] = (CONFIG.ruleStats[reason] || 0) + 1;
 }
 
-export function logBlocked(reason: string, info: any, src?: string): void {
-  blockedLog.unshift({
-    title: (info && info.title) || '',
-    up: (info && info.up) || '',
-    uid: (info && info.uid) || '',
-    bvid: (info && info.bvid) || '',
-    link: (info && info.link) || '',
-    src: src || 'DOM',
-    reason,
-    t: Date.now(),
-  });
+/** 把一条 BlockEvent 写入环形记录；所有域共用同一形状。 */
+export function logBlockedEvent(event: BlockEvent): void {
+  blockedLog.unshift(event);
   if (blockedLog.length > BLOCKED_LOG_MAX) blockedLog.pop();
 }
 
@@ -89,11 +95,13 @@ function notifyBatched(): void {
 }
 
 // 记账：计数 + 日志 + 通知 UI。拦截层（无 card）与 DOM 层共用。
-export function recordBlock(reason: string, info: any, src?: string): void {
-  logBlocked(reason, info, src);
+export function recordBlock(reason: string, info: any, source: BlockSource): void {
+  const event = makeBlockEvent(reason, info, source);
+  logBlockedEvent(event);
+  if (event.source === 'NET') rememberBlockedTarget(info);
   bumpRuleStat(reason);
   sessionBlocked++;
   CONFIG.blockedCount++;
   notifyBatched();
-  log(() => `拦截🚫 ${reason} ${info && info.up ? info.up + ' · ' : ''}${(info && info.title) || '(无标题)'}`);
+  log(() => `命中 ${reason} ${info && info.up ? info.up + ' · ' : ''}${(info && info.title) || '(无标题)'}`);
 }
